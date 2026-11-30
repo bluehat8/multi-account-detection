@@ -21,7 +21,7 @@ create table if not exists benefit_grants (
   primary key (user_id, benefit)
 );
 
--- Grants are evidence: never rewritten or deleted (only cascaded with the account).
+-- Grants are evidence: rows can't be rewritten (deletes still happen through the account cascade).
 create or replace function benefit_grants_immutable() returns trigger language plpgsql as $$
 begin
   raise exception 'benefit_grants rows are permanent';

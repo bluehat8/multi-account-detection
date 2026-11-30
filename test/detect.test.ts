@@ -103,5 +103,6 @@ test("payment and identity adapters", () => {
   assert.deepEqual(oauthSignals("github", { id: 42, email: "x@y.z" }), { oauth: { provider: "github", id: 42 }, email: null });
   assert.throws(() => oauthSignals("google", { email: "x@y.z" }));
   assert.equal(clientIp({ "x-forwarded-for": "1.2.3.4" }, "10.0.0.1", "none"), "10.0.0.1");
-  assert.equal(clientIp({ "x-forwarded-for": "1.2.3.4, 10.0.0.2" }, "10.0.0.1", "x-forwarded-for"), "1.2.3.4");
+  // client spoofs "6.6.6.6"; the proxy appends the real address last
+  assert.equal(clientIp({ "x-forwarded-for": "6.6.6.6, 1.2.3.4" }, "10.0.0.1", "x-forwarded-for"), "1.2.3.4");
 });

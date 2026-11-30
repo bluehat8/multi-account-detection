@@ -35,9 +35,10 @@ export function clientIp(
   };
   if (trust === "cloudflare") return h("cf-connecting-ip") ?? remoteAddress ?? null;
   if (trust === "x-forwarded-for") {
-    // shortcut: takes the left-most hop; with several proxies, take the entry your proxy appends.
-    const first = h("x-forwarded-for")?.split(",")[0]?.trim();
-    return first || remoteAddress || null;
+    // Right-most = appended by your proxy; left entries are client-controlled.
+    // shortcut: assumes exactly one trusted proxy; with N proxies take the N-th from the right.
+    const last = h("x-forwarded-for")?.split(",").at(-1)?.trim();
+    return last || remoteAddress || null;
   }
   return remoteAddress ?? null;
 }
