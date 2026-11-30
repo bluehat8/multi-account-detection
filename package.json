@@ -1,0 +1,12 @@
+{
+  "name": "multi-account-detection",
+  "private": true,
+  "type": "module",
+  "description": "Claude skill + reference code for one-account-per-person enforcement",
+  "scripts": {
+    "test": "node --test \"test/*.test.ts\""
+  },
+  "engines": {
+    "node": ">=23.6"
+  }
+}

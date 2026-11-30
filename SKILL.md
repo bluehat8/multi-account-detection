@@ -1,121 +1,90 @@
 ---
 name: multi-account-detection
-description: Add duplicate / multi-account detection to an app so one person can't farm free tiers, trials, promo or subsidized credits with several accounts. Links accounts by payment card fingerprint (Stripe), OAuth identity (GitHub/Google), normalized email, device and IP, scores the link, and gates only the free/subsidized benefits. Use when the user asks for "one account per user", multi-account or duplicate account detection, trial/free-tier/referral abuse prevention, "detectar cuentas múltiples", "cuentas duplicadas", "abuso de prueba gratis".
+description: Add one-account-per-person enforcement to an app so a person can't farm free tiers, trials, promo/referral credits or subsidized plans with several accounts. Ships stack-agnostic TypeScript (normalizers, HMAC signals, scoring, benefit gate, Postgres + in-memory stores), a Postgres migration, Stripe/other-gateway/OAuth/IP/device-id adapters, tests, ES/EN Terms + Privacy clauses and user emails. Use when the user asks for "one account per user", multi-account or duplicate account detection, trial/free-tier/referral abuse prevention, linked accounts, "detectar cuentas múltiples", "cuentas duplicadas", "abuso de prueba gratis", "una cuenta por persona".
 ---
 
 # Multi-account detection
 
-Goal: know when several accounts belong to the same person, and stop that person from collecting free or subsidized value more than once. Paid usage is not the problem; giveaways are.
+Know when several accounts belong to one person, and stop that person from collecting **free or subsidized** value twice. Paid usage is never the problem; giveaways are. Never block login or paid usage automatically.
 
-## 1. Look before building
+Everything below lives next to this file. Copy what the project needs; adapt, don't vendor blindly.
 
-- Find the stack: DB (Postgres, InsForge, Supabase, Prisma...), auth (OAuth providers, email/password), payments (Stripe?), where signup / login / checkout / credit grants happen.
-- Find what is actually given away: trial days, free credits, free quota, referral bonus, plan subsidy. Those are the only places you enforce.
-- Reuse the project's existing tables, migrations style, webhook handler and admin tooling. Don't add a fraud SaaS or a new dependency unless the user asks.
+| Path | What |
+|---|---|
+| `src/normalize.ts` | email (gmail dots, +tags), phone (E.164-ish), ID document, billing name, IP (IPv6 → /64) |
+| `src/signals.ts` | `buildSignals(secret, input)` → HMAC-hashed signals; raw values never stored |
+| `src/detect.ts` | weights, share caps, `scoreLinks`, `linkedAccounts`, `checkBenefit`, `claimBenefit` |
+| `src/store.ts` | `SignalStore` port, `MemoryStore`, `PgStore(query)` for any Postgres driver |
+| `sql/001_multi_account.sql` | tables, `find_signal_matches()`, permanent grants, terms acceptance, retention purge |
+| `integrations/payments.ts` | Stripe (PaymentMethod / Charge / PaymentIntent) and BIN+last4+expiry for gateways without fingerprints |
+| `integrations/identity.ts` | OAuth stable id, client IP with explicit proxy trust, device-id header |
+| `integrations/device-id.client.ts` | browser device id (localStorage + cookie) |
+| `test/detect.test.ts` | `node --test "test/*.test.ts"` (Node ≥ 23.6) |
+| `references/patterns.md` | field-tested patterns: review UX, families, DB enforcement, offer switch, CAPTCHA, rate limits, webhooks, evidence |
+| `templates/legal.{es,en}.md` | Terms + Privacy clauses |
+| `templates/emails.{es,en}.md` | notice, benefit denied, review resolved, closure |
 
-## 2. Signals (strongest first)
+## Workflow
 
-| Signal | Strength | How to get it |
-|---|---|---|
-| Card fingerprint | Strong | Stripe `PaymentMethod.card.fingerprint` (same card ⇒ same value across customers). Read it in the existing webhook (`checkout.session.completed`, `invoice.paid`, `payment_method.attached`). |
-| OAuth subject | Strong | Provider's stable user id (GitHub `id`, Google `sub`), never the username/email. Should already be UNIQUE: one provider identity ⇒ one account. |
-| Verified phone | Strong | Only if the app already verifies phones. Normalize to E.164. |
-| Normalized email | Medium | See `normalizeEmail` below. |
-| Device id | Medium | A long-lived random id in a first-party cookie/localStorage set at signup. Optional: open-source FingerprintJS if already installed. |
-| Billing name + postal code | Medium | From the payment provider. |
-| IP / ASN | Weak | Shared Wi-Fi, CGNAT and offices make it noisy. Never act on IP alone. |
-| Similar email local part, signup timing | Weak | Tie-breakers only. |
+### 1. Read the project first
+- Stack: language, DB and migration style, auth (OAuth? email/password? OTP?), payment provider and its webhook handler, admin/backoffice, email sender.
+- **What is given away**: trial, free credits/quota, referral bonus, intro price, plan subsidy. Those are the only enforcement points.
+- What already exists: per-account trial guards, unique indexes, CAPTCHA, rate limiting, audit tables, terms checkbox. Extend them; don't duplicate.
+- Non-TS backend (C#, Python, Go, Dart): port `normalize` + `detect` (≈150 lines) to the project's language, keep the SQL as is. Keep normalization identical in code and SQL.
 
+### 2. Storage
+- Add `sql/001_multi_account.sql` as a migration in the project's format. Change `user_id text` to the real id type and add FKs.
+- Lock the tables to the backend (RLS with no client policies on Supabase/InsForge; no grants to app roles that clients use).
+- Secret: `SIGNALS_SECRET` (≥ 32 chars) in the project's secret store. Rotating it breaks links with old rows — rehash or accept.
+
+### 3. Capture signals (server side, after the action succeeds)
+| Moment | Signals |
+|---|---|
+| Signup | email, phone (+ country code), document if collected, device id, IP, OAuth id |
+| Login | device id, IP (cheap upsert; updates `last_seen_at`) |
+| Payment webhook (signature verified) | card fingerprint / BIN+last4+expiry, billing name + postal |
+| Admin edits identity fields | re-capture the edited fields |
+
+`await store.addSignals(userId, buildSignals(secret, input))`. Capture failures must not break signup or payment: log and continue.
+
+### 4. Enforce at the benefit
+Right before granting a trial/credit/bonus:
 ```ts
-// gmail ignores dots and +tags; most providers ignore +tags
-export function normalizeEmail(raw: string): string {
-  const [local, domain] = raw.trim().toLowerCase().split("@");
-  if (!local || !domain) return raw.trim().toLowerCase();
-  const d = domain === "googlemail.com" ? "gmail.com" : domain;
-  let l = local.split("+")[0];
-  if (d === "gmail.com") l = l.replace(/\./g, "");
-  return `${l}@${d}`;
-}
+const r = await claimBenefit(store, userId, "trial");
+if (r.decision === "deny")   -> no trial, show "already used by a linked account" + support contact
+if (r.decision === "review") -> hold the benefit, put it in the support queue
+if (r.decision === "grant")  -> grant as usual (claimBenefit already recorded it)
 ```
+- Keep any existing per-account guard (e.g. a unique index on one trial per owner); this adds the per-person layer.
+- Map decisions to reason codes (`LINKED_ACCOUNT_USED_TRIAL`) and to user copy in one place.
+- High-value benefits: wrap claim in a transaction + advisory lock (see the `shortcut:` note in `detect.ts`).
 
-## 3. Storage
+### 5. Support tooling
+- Linked-accounts view in the existing admin: `linkedAccounts(store, userId)` with score, verdict, and **which kinds matched** (never the hashes).
+- Actions: mark false positive (`account_link_overrides`), confirm, start consolidation.
+- Consolidation flow (from `templates/emails.*`): notice with deadline (default 14 days) → other plans stop renewing → close the rest → refund or credit unused renewals. Immediate action only for fraud, bots, resale, chargebacks.
+- Closing for abuse: soft-delete the account and keep its signals for the period stated in the privacy policy (default 12 months) so it can't just re-register; normal deletions cascade.
 
-One table, values hashed with a server secret (HMAC), so raw cards/IPs/devices are never stored in it.
+### 6. Stop bulk creation (if missing)
+CAPTCHA verified server-side on signup, signup/login rate limit per IP, email confirmation before any benefit. Details in `references/patterns.md`.
 
-```sql
-create table account_signals (
-  user_id    uuid not null references users(id) on delete cascade,
-  kind       text not null,          -- 'card','oauth','email','device','phone','ip'
-  value_hash text not null,          -- hmac_sha256(SIGNALS_SECRET, kind || ':' || value)
-  created_at timestamptz not null default now(),
-  primary key (user_id, kind, value_hash)
-);
-create index on account_signals (kind, value_hash);
-```
+### 7. Legal and evidence
+- Merge `templates/legal.{es,en}.md` into the project's Terms and Privacy pages (fill `[BRACKETS]`, keep periods equal to the SQL purge).
+- Record acceptance server-side (`terms_acceptances` with version); a checkbox alone is not evidence.
+- Schedule `purge_account_signals()` daily.
+- Regulated apps (lending, health, fintech): flag that local data-protection law and a lawyer must review device/IP collection and the clauses.
 
-Record signals at signup, login (device, ip) and in the payment webhook (card). Upsert, ignore duplicates.
+### 8. Tests
+Port or run `test/detect.test.ts`. Add one integration test for the real enforcement point: two accounts with the same card → second one doesn't get the trial; a false-positive override restores it.
 
-Linked accounts for a user:
+## Defaults (tune per product)
+- Weights: card 100, oauth 100, document 100, phone 80, card_partial 70, device 50, email 50, billing 40, ip 10.
+- Verdict: ≥ 100 same person, 50–99 review, < 50 ignore. IP alone never acts.
+- Share caps: a value held by more than 20 accounts (IP), 10 (device) or 5 (billing) is ignored as noise.
+- Where families legitimately share a phone/ID/card (schools, clinics, household plans), lower that signal or send it to review instead of deny.
 
-```sql
-select o.user_id, array_agg(distinct o.kind) as shared
-from account_signals me
-join account_signals o
-  on o.kind = me.kind and o.value_hash = me.value_hash and o.user_id <> me.user_id
-where me.user_id = $1
-group by o.user_id;
-```
-
-## 4. Scoring and decision
-
-Weights (tune per product): card 100, oauth 100, phone 80, device 50, email 50, billing 40, ip 10.
-Score a pair = sum of distinct shared kinds.
-
-- **≥ 100** → same person. Don't grant the free/subsidized benefit again.
-- **50–99** → flag for review; grant nothing new that's free until reviewed.
-- **< 50** → ignore.
-
-Rules:
-- Enforce only where value is given (trial start, free credit grant, referral payout, discounted plan). Never block login or paid usage automatically.
-- The first account keeps its benefits; later linked accounts get the paid-only experience.
-- Log every decision (user, linked ids, kinds, score) so support can explain it.
-- Give support a way to see linked accounts (reuse the existing admin page/CLI) and to mark a link as false positive (e.g. family sharing a card) — store it and respect it in the check.
-
-### Consolidation flow (when a person already has several accounts)
-
-1. Notify by email: list the linked accounts, the rule, and a deadline (e.g. 14 days) to pick one.
-2. Paid plans on the other accounts cancel at period end (no new renewals); nothing is deleted yet.
-3. After the deadline, close the others and keep the chosen one. Export/transfer data first if the product allows.
-4. Only skip notice for clear bad faith (bot-created accounts, chargebacks, resold access).
-
-Refunds: a paid renewal on an account being closed that shows ~0% usage → refund or credit it to the kept account. Refusing it reads as punishing a paying customer and invites chargebacks. Cause-based terminations (fraud, bots, resale) can stay non-refundable.
-
-## 5. Policy text and legal (don't skip)
-
-Draft or update these in the project's own Terms / Privacy pages (adapt wording, don't copy any vendor's text):
-
-**Terms — one account per person**
-- Each individual may hold one account; extra accounts via different emails, names, cards or devices are a breach.
-- Explicitly covers free tiers, trials, intro/low-cost plans, promo and referral credits.
-- No automated (bot/script) account creation.
-- Define "person" and the allowed exceptions: work accounts under an organization, family members sharing a card (reviewable).
-- Consequences in steps: notice → choose one account by a date → close the rest; immediate action only for fraud/bots/resale. Avoid "without notice" for honest duplicates — it contradicts a cure-period clause and is hard to defend.
-- Appeal path: a support address where a flagged user can contest a link.
-- Free/promo credits: no cash value, non-transferable, revocable if obtained through duplicate accounts.
-- Refund clause that matches the consolidation rule above, stated in the same place.
-
-**Privacy policy — must match the Terms**
-- List the signals used to link accounts (email, payment fingerprint from the payment processor, OAuth identity, device id, IP/network, usage patterns) and the purpose: fraud and abuse prevention. Put it in the privacy policy, not only in the Terms.
-- Name the processors involved (payment provider, auth provider, analytics).
-- Give concrete retention numbers (e.g. IP 90 days, other signals while the account exists + 12 months for closed-for-abuse accounts) instead of "as long as necessary".
-- Say what happens to the data of closed linked accounts.
-- EU/EEA/UK consumers: keep the 14-day withdrawal right; unused paid periods are refundable under it.
-- Fintech / regulated apps: check local data-protection law before storing device or IP signals.
-
-**UX**
-- Tell the user why a benefit wasn't granted, in plain words, with the support contact. Don't silently ban.
-- Retention job: delete `ip` rows after the stated period; cascade on account deletion.
-
-## 6. Tests
-
-At minimum: `normalizeEmail` cases (dots, +tags, googlemail, uppercase), two users sharing a card are linked with score ≥ 100, sharing only an IP stays < 50, the free credit grant is skipped for the second linked account, a false-positive override restores it.
+## Don'ts
+- Don't store raw cards, IPs or device ids in the signals table; don't log them.
+- Don't key rate limits or links on attacker-chosen values alone (email, username).
+- Don't auto-ban, don't block paid usage, don't say "without notice" for honest duplicates.
+- Don't add a fraud SaaS or dependency unless the user asks; upgrade the device signal to the payment gateway's fingerprint SDK only when already available.
