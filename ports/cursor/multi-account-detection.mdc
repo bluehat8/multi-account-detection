@@ -1,0 +1,14 @@
+---
+description: One-account-per-person enforcement. Use when working on trials, free credits, referral bonuses, signup abuse, duplicate or linked accounts.
+alwaysApply: false
+---
+
+<!-- Copy to .cursor/rules/multi-account-detection.mdc in the project.
+     Assumes the kit is vendored at .agents/skills/multi-account-detection/. -->
+
+Follow `.agents/skills/multi-account-detection/SKILL.md`.
+
+- Reuse its reference code (`src/`, `sql/`, `integrations/`); port it if the backend isn't TypeScript.
+- Enforce only on free/subsidized benefits (trial, free credits, referral, intro price). Never block login or paid usage.
+- Hash signals with HMAC; never store raw cards, IPs or device ids.
+- Start legal text and user emails from `templates/` (ES/EN).

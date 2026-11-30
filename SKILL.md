@@ -23,6 +23,7 @@ Everything below lives next to this file. Copy what the project needs; adapt, do
 | `references/patterns.md` | field-tested patterns: review UX, families, DB enforcement, offer switch, CAPTCHA, rate limits, webhooks, evidence |
 | `templates/legal.{es,en}.md` | Terms + Privacy clauses |
 | `templates/emails.{es,en}.md` | notice, benefit denied, review resolved, closure |
+| `ports/` | AGENTS.md snippet and Cursor rule, for agents that don't load skills |
 
 ## Workflow
 

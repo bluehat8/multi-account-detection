@@ -1,16 +1,35 @@
 # multi-account-detection
 
-A [Claude Code](https://claude.com/claude-code) skill and reference code for **one account per person**: detect when several accounts belong to the same person and stop them from collecting free trials, free credits, referral bonuses or subsidized plans more than once, without blocking paid usage.
+An agent skill and reference kit for **one account per person**: detect when several accounts belong to the same person and stop them from collecting free trials, free credits, referral bonuses or subsidized plans more than once, without blocking paid usage.
 
-Stack-agnostic: TypeScript with zero dependencies, plain Postgres, adapters you can port to any backend.
+- **Agent-agnostic**: `SKILL.md` follows the open [Agent Skills](https://agentskills.io) format (Claude Code, Codex, GitHub Copilot, Cursor, Gemini CLI, OpenCode and others), plus drop-in ports for agents that only read rules files.
+- **Stack-agnostic**: TypeScript with zero dependencies, plain Postgres, a storage port (`SignalStore`) you can implement for any database, and logic small enough to port to C#, Python, Go or Dart.
+- **Usable without any agent**: it's also a plain library + migration + templates.
 
 ## Install
 
+### Any agent, one command
 ```bash
-git clone https://github.com/bluehat8/multi-account-detection ~/.claude/skills/multi-account-detection
+npx skills add bluehat8/multi-account-detection
 ```
+The [skills CLI](https://github.com/vercel-labs/skills) detects your installed agents and links the skill into each one. The repo is private, so your git credentials need access to it.
 
-Then, in any project, ask Claude something like *"add one-account-per-person detection to the trial"* or run `/multi-account-detection`.
+### Manual (global, all agents on the machine)
+```bash
+git clone https://github.com/bluehat8/multi-account-detection ~/.agents/skills/multi-account-detection
+```
+Then link it where each agent looks for skills, e.g. `~/.claude/skills/`, `~/.codex/skills/` (symlink on macOS/Linux, `New-Item -ItemType Junction` on Windows).
+
+### Per project (shared with the team)
+Vendor the folder at `.agents/skills/multi-account-detection/` (copy or `git submodule add`), then:
+
+| Agent | Add |
+|---|---|
+| Reads `SKILL.md` natively (Claude Code, Codex, Copilot, Gemini CLI, OpenCode…) | nothing else, or also link it into the agent's project skills folder (`.claude/skills/`, `.github/skills/`…) |
+| Reads `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` / `copilot-instructions.md` | paste [`ports/AGENTS.snippet.md`](ports/AGENTS.snippet.md) |
+| Cursor rules | copy [`ports/cursor/multi-account-detection.mdc`](ports/cursor/multi-account-detection.mdc) to `.cursor/rules/` |
+
+Then ask your agent something like *"add one-account-per-person detection to the trial"*.
 
 ## How it works
 
@@ -74,7 +93,8 @@ if (decision === "review") return holdTrialForReview();
 ## Repository layout
 
 ```
-SKILL.md                         instructions Claude follows
+SKILL.md                         agent instructions (Agent Skills format)
+ports/                           AGENTS.md snippet and Cursor rule for agents without skills support
 src/                             normalize, signals, detect (scoring + gate), store (memory + Postgres)
 sql/001_multi_account.sql        migration: signals, grants, overrides, decisions, terms, purge
 integrations/                    Stripe & other gateways, OAuth, IP, browser device id
