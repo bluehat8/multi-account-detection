@@ -142,3 +142,7 @@ Downloaded at runtime by `refreshLists()` into your database; not redistributed 
 | Disposable email domains | [disposable-email-domains/disposable-email-domains](https://github.com/disposable-email-domains/disposable-email-domains) | CC0 |
 | Tor exit nodes | [Tor Project bulk exit list](https://check.torproject.org/torbulkexitlist) | public |
 | VPN and datacenter ranges | [X4BNet/lists_vpn](https://github.com/X4BNet/lists_vpn) | MIT; built from IPLocate data (CC BY-SA 4.0, attribution required) |
+
+## License
+
+[MIT](LICENSE). The legal templates are starting points, not legal advice. Risk lists keep their own licenses (table above) and are downloaded by you, not shipped here.

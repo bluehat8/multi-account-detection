@@ -1,6 +1,7 @@
 {
   "name": "multi-account-detection",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "description": "Agent skill + reference code for one-account-per-person enforcement",
   "scripts": {
