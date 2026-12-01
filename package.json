@@ -4,7 +4,12 @@
   "type": "module",
   "description": "Claude skill + reference code for one-account-per-person enforcement",
   "scripts": {
-    "test": "node --test \"test/*.test.ts\""
+    "test": "node --test \"test/*.test.ts\"",
+    "typecheck": "tsc -p ."
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
   },
   "engines": {
     "node": ">=23.6"

@@ -27,7 +27,9 @@ Vendor the folder at `.agents/skills/multi-account-detection/` (copy or `git sub
 |---|---|
 | Reads `SKILL.md` natively (Claude Code, Codex, Copilot, Gemini CLI, OpenCode…) | nothing else, or also link it into the agent's project skills folder (`.claude/skills/`, `.github/skills/`…) |
 | Reads `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` / `copilot-instructions.md` | paste [`ports/AGENTS.snippet.md`](ports/AGENTS.snippet.md) |
-| Cursor rules | copy [`ports/cursor/multi-account-detection.mdc`](ports/cursor/multi-account-detection.mdc) to `.cursor/rules/` |
+| Cursor | link the folder into `.cursor/skills/`, or copy [`ports/cursor/multi-account-detection.mdc`](ports/cursor/multi-account-detection.mdc) to `.cursor/rules/` |
+
+Pick one install method per agent: installing globally and per project at the same time loads the skill twice.
 
 Then ask your agent something like *"add one-account-per-person detection to the trial"*.
 
@@ -107,7 +109,9 @@ templates/emails.{es,en}.md      user emails: notice, benefit denied, review res
 ## Tests
 
 ```bash
-npm test
+npm install        # dev only: typescript + @types/node
+npm test           # node --test, Node >= 23.6
+npm run typecheck  # tsc --noEmit, strict
 ```
 
 ## Notes

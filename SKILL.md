@@ -7,6 +7,16 @@ description: Add one-account-per-person enforcement to an app so a person can't 
 
 Know when several accounts belong to one person, and stop that person from collecting **free or subsidized** value twice. Paid usage is never the problem; giveaways are. Never block login or paid usage automatically.
 
+## When to Activate
+
+- Adding or changing a free trial, free credits/quota, referral bonus, intro price or any subsidized plan.
+- "One account per person", duplicate/linked accounts, multi-accounting, trial or promo abuse.
+- Signup/checkout hardening against bulk account creation.
+- Writing Terms/Privacy clauses or user emails about duplicate accounts.
+- Not for: KYC/identity verification, payment fraud scoring (chargebacks, stolen cards), bot detection alone.
+
+## Kit
+
 Everything below lives next to this file. Copy what the project needs; adapt, don't vendor blindly.
 
 | Path | What |
@@ -84,8 +94,42 @@ Port or run `test/detect.test.ts`. Add one integration test for the real enforce
 - Share caps: a value held by more than 20 accounts (IP), 10 (device) or 5 (billing) is ignored as noise.
 - Where families legitimately share a phone/ID/card (schools, clinics, household plans), lower that signal or send it to review instead of deny.
 
-## Don'ts
-- Don't store raw cards, IPs or device ids in the signals table; don't log them.
-- Don't key rate limits or links on attacker-chosen values alone (email, username).
-- Don't auto-ban, don't block paid usage, don't say "without notice" for honest duplicates.
-- Don't add a fraud SaaS or dependency unless the user asks; upgrade the device signal to the payment gateway's fingerprint SDK only when already available.
+## Anti-Patterns
+
+```ts
+// FAIL: left-most X-Forwarded-For is client-controlled; anyone can plant another user's IP
+const ip = req.headers["x-forwarded-for"].split(",")[0];
+// PASS: explicit proxy trust, proxy-appended entry
+const ip = clientIp(req.headers, req.socket.remoteAddress, "x-forwarded-for");
+
+// FAIL: raw identity values in the table / logs (a breach leaks every card and phone)
+await db.insert({ user_id, kind: "phone", value: "+50588881234" });
+// PASS: normalized + HMAC, raw values never leave signals.ts
+await store.addSignals(userId, buildSignals(secret, { phone, defaultCountryCode: "505" }));
+
+// FAIL: blocking the account
+if (links.length) throw new Error("banned");
+// PASS: gate only the free benefit
+const { decision } = await claimBenefit(store, userId, "trial");
+```
+
+- Keying links or rate limits on attacker-chosen values alone (email, username).
+- Auto-banning, blocking paid usage, or "without notice" for honest duplicates.
+- Acting on IP alone; treating shared family phones/cards as fraud without review.
+- Adding a fraud SaaS or new dependency unless asked; upgrade the device signal to the payment gateway's fingerprint SDK only when it is already available.
+
+## Verification checklist
+
+- [ ] Migration applied; tables unreachable from client roles (RLS / grants).
+- [ ] `SIGNALS_SECRET` ≥ 32 chars in the secret store, not in code or logs.
+- [ ] Signals captured at signup, login and in the signature-verified payment webhook; capture errors don't break those flows.
+- [ ] Every free/subsidized grant goes through `claimBenefit`; existing per-account guards kept.
+- [ ] Support can see linked accounts (kinds, not hashes) and mark false positives.
+- [ ] Terms + Privacy updated, acceptance recorded with version, retention = `purge_account_signals()` schedule.
+- [ ] Test: two accounts, same card → second doesn't get the benefit; override restores it.
+- [ ] Code ported/copied type-checks (`npm run typecheck` here) and tests pass (`npm test`).
+
+## Related Skills
+
+- `security-audit`: review the signup/checkout surface after wiring this in.
+- Backend skills for the project's stack (e.g. `insforge`, `insforge-cli`): migrations, RLS and functions.
