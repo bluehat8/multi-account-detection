@@ -12,7 +12,7 @@ An agent skill and reference kit for **one account per person**: detect when sev
 ```bash
 npx skills add bluehat8/multi-account-detection
 ```
-The [skills CLI](https://github.com/vercel-labs/skills) detects your installed agents and links the skill into each one. The repo is private, so your git credentials need access to it.
+The [skills CLI](https://github.com/vercel-labs/skills) detects your installed agents and links the skill into each one.
 
 ### Manual (global, all agents on the machine)
 ```bash
