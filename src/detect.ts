@@ -1,6 +1,7 @@
 // Scoring and the benefit gate: the only place that decides.
 import type { SignalKind } from "./signals.ts";
 import type { Match, ShareCaps, SignalStore, VelocityRule } from "./store.ts";
+import { DEFAULT_REVIEW_FLAGS } from "./risk.ts";
 
 /**
  * Probability that two accounts sharing ONE value of this kind (and only those two) are the same person.
@@ -41,6 +42,7 @@ export interface DetectOptions {
   reviewAt?: number; // percent, default 60
   velocity?: VelocityRule[]; // [] disables
   maxClusterSize?: number; // default 25
+  reviewFlags?: string[]; // account flags that send a claim to review; default DEFAULT_REVIEW_FLAGS
 }
 
 export interface Link {
@@ -126,13 +128,14 @@ export interface BenefitDecision {
   cluster: string[]; // transitive same-person accounts
   holders: string[]; // linked/cluster accounts that already received this benefit
   bursts: Burst[]; // velocity rules exceeded
+  flags: string[]; // account risk flags that triggered review (disposable_email, tor_ip...)
 }
 
-function decide(links: Link[], cluster: Set<string>, held: Set<string>, bursts: Burst[]): BenefitDecision["decision"] {
+function decide(links: Link[], cluster: Set<string>, held: Set<string>, suspicious: boolean): BenefitDecision["decision"] {
   if ([...cluster].some((u) => held.has(u))) return "deny";
   if (links.some((l) => l.verdict === "same_person" && held.has(l.userId))) return "deny";
   if (links.some((l) => held.has(l.userId))) return "review";
-  return bursts.length ? "review" : "grant";
+  return suspicious ? "review" : "grant";
 }
 
 async function bursts(store: SignalStore, userId: string, rules: VelocityRule[]): Promise<Burst[]> {
@@ -155,17 +158,26 @@ export async function checkBenefit(
   benefit: string,
   opts: DetectOptions = {},
 ): Promise<BenefitDecision> {
-  const [direct, cluster, burst] = await Promise.all([
+  const reviewFlags = new Set<string>(opts.reviewFlags ?? DEFAULT_REVIEW_FLAGS);
+  const [direct, cluster, burst, accountFlags] = await Promise.all([
     linkedAccounts(store, userId, opts),
     samePersonCluster(store, userId, opts),
     bursts(store, userId, opts.velocity ?? DEFAULT_VELOCITY),
+    store.flags(userId),
   ]);
+  const flags = accountFlags.filter((f) => reviewFlags.has(f));
   const links = direct.filter((l) => l.verdict !== "none");
   const candidates = [...new Set([...links.map((l) => l.userId), ...cluster])];
   const holders = candidates.length ? (await store.grantsFor(candidates, benefit)).map((g) => g.userId) : [];
-  const decision = decide(links, new Set(cluster), new Set(holders), burst);
-  await store.logDecision({ userId, benefit, decision, score: links[0]?.score ?? 0, links: { links, cluster, burst } });
-  return { decision, links, cluster, holders, bursts: burst };
+  const decision = decide(links, new Set(cluster), new Set(holders), burst.length > 0 || flags.length > 0);
+  await store.logDecision({
+    userId,
+    benefit,
+    decision,
+    score: links[0]?.score ?? 0,
+    links: { links, cluster, burst, flags },
+  });
+  return { decision, links, cluster, holders, bursts: burst, flags };
 }
 
 /**
@@ -191,7 +203,7 @@ export async function claimBenefit(
     .filter((g) => g.userId !== userId)
     .filter((g) => g.grantedAt < mine.grantedAt || (g.grantedAt === mine.grantedAt && g.userId < userId))
     .map((g) => g.userId);
-  const decision = decide(pre.links, new Set(pre.cluster), new Set(earlier), []);
+  const decision = decide(pre.links, new Set(pre.cluster), new Set(earlier), false);
   if (decision === "grant") return pre;
 
   await store.revokeBenefit(userId, benefit);

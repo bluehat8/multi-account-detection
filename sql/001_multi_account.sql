@@ -125,6 +125,31 @@ returns void language sql as $$
   delete from account_link_decisions where created_at < now() - interval '2 years';
 $$;
 
+-- Risk lists, refreshed by src/lists.ts (disposable email domains, Tor exits, VPN/datacenter ranges).
+-- They flag an account; they never link two accounts.
+create table if not exists risk_domains (
+  domain     text        not null,              -- lowercase, e.g. 'mailinator.com'
+  source     text        not null,
+  updated_at timestamptz not null default now(),
+  primary key (domain, source)
+);
+create table if not exists risk_networks (
+  network    cidr        not null,
+  kind       text        not null check (kind in ('tor','vpn','datacenter')),
+  source     text        not null,
+  updated_at timestamptz not null default now(),
+  primary key (network, kind, source)
+);
+create index if not exists risk_networks_gist on risk_networks using gist (network inet_ops);
+
+-- Flags raised on an account (disposable_email, tor_ip, vpn_ip, datacenter_ip...).
+create table if not exists account_risk_flags (
+  user_id    text        not null,
+  flag       text        not null,
+  created_at timestamptz not null default now(),
+  primary key (user_id, flag)
+);
+
 -- Backend-only. On Supabase/InsForge/PostgREST-style platforms, tables in "public" are reachable
 -- by client roles by default: without this, any signed-in user could read who is linked to whom,
 -- mark their own link as a false positive, or delete a grant to claim a benefit again.
@@ -135,14 +160,17 @@ alter table benefit_grants         enable row level security;
 alter table account_link_overrides enable row level security;
 alter table account_link_decisions enable row level security;
 alter table terms_acceptances      enable row level security;
-revoke all on account_signals, benefit_grants, account_link_overrides, account_link_decisions, terms_acceptances from public;
+alter table risk_domains           enable row level security;
+alter table risk_networks          enable row level security;
+alter table account_risk_flags     enable row level security;
+revoke all on account_signals, benefit_grants, account_link_overrides, account_link_decisions, terms_acceptances, risk_domains, risk_networks, account_risk_flags from public;
 revoke execute on function find_signal_matches(text, jsonb), signal_velocity(text, jsonb), purge_account_signals() from public;
 do $$
 declare r text;
 begin
   foreach r in array array['anon', 'authenticated'] loop
     if exists (select 1 from pg_roles where rolname = r) then
-      execute format('revoke all on account_signals, benefit_grants, account_link_overrides, account_link_decisions, terms_acceptances from %I', r);
+      execute format('revoke all on account_signals, benefit_grants, account_link_overrides, account_link_decisions, terms_acceptances, risk_domains, risk_networks, account_risk_flags from %I', r);
       execute format('revoke all on sequence account_link_decisions_id_seq from %I', r);
       execute format('revoke execute on function find_signal_matches(text, jsonb), signal_velocity(text, jsonb), purge_account_signals() from %I', r);
     end if;

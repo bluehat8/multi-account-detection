@@ -26,6 +26,8 @@ Everything below lives next to this file. Copy what the project needs; adapt, do
 | `src/detect.ts` | noisy-OR confidences, crowding decay, share caps, velocity rules, `scoreLinks`, `linkedAccounts`, `samePersonCluster`, `checkBenefit`, `claimBenefit` |
 | `src/store.ts` | `SignalStore` port, `MemoryStore`, `PgStore(query)` for any Postgres driver |
 | `sql/001_multi_account.sql` | tables, `find_signal_matches()`, permanent grants, terms acceptance, retention purge |
+| `src/lists.ts` | `refreshLists()`: disposable-email, Tor exit, VPN and datacenter lists → Postgres, validated, fail-safe |
+| `src/risk.ts` | `assessSignup()`: account flags + which IP may link; `NEVER_DISPOSABLE` guard |
 | `integrations/payments.ts` | Stripe (PaymentMethod / Charge / PaymentIntent) and BIN+last4+expiry for gateways without fingerprints |
 | `integrations/identity.ts` | OAuth stable id, client IP with explicit proxy trust, device-id header |
 | `integrations/device-id.client.ts` | browser device id (localStorage + cookie) |
@@ -58,6 +60,14 @@ Everything below lives next to this file. Copy what the project needs; adapt, do
 | Admin edits identity fields | re-capture the edited fields |
 
 `await store.addSignals(userId, buildSignals(secret, input))`. Capture failures must not break signup or payment: log and continue.
+
+At signup/login, classify first with the risk lists, store the flags, and link with `linkIp` instead of the raw IP:
+```ts
+const { flags, linkIp } = await assessSignup(store, { email, ip });   // PgStore/MemoryStore implement RiskLists
+await store.addFlags(userId, flags);                                   // disposable_email, tor_ip, vpn_ip, datacenter_ip
+await store.addSignals(userId, buildSignals(secret, { ip: linkIp, deviceId }));  // Tor/VPN/datacenter IPs never link
+```
+Schedule `refreshLists(query)` (`src/lists.ts`) daily, hourly if Tor matters. It validates every line and skips a source that looks truncated, garbled or oversized, keeping its previous rows. Use the non-"strict" disposable lists: the strict ones include outlook.com/proton.me on purpose; `NEVER_DISPOSABLE` is a second guard.
 
 Why verified only: a typed, unverified phone (80) + ID number (100) lets an attacker register with a victim's identifiers, claim the trial first, and get the real person denied later. Unverified values may feed review queues, never `same_person`.
 
@@ -101,6 +111,7 @@ Port or run `test/detect.test.ts`. Add one integration test for the real enforce
 - **Near-duplicate emails**: `email_stem` (first alphabetic token ≥ 4 letters of the local part) links agustin.amaya / agustin.catarsis without un-hashing anything.
 - **Velocity**: > 3 accounts first seen on one device in 24h, > 10 on one IP in 1h, > 3 on one card in 7 days → review, even with no holder. `velocity: []` disables.
 - **Share caps** (cost + noise): ip 20, device 10, billing 5, email_stem 50.
+- **Risk flags**: `disposable_email` and `tor_ip` send a claim to review; `vpn_ip` and `datacenter_ip` only stop the IP from linking (iCloud Private Relay and corporate VPNs live there). Flags never link accounts.
 - Where families legitimately share a phone/ID/card (schools, clinics, household plans), lower that confidence or keep it at review.
 
 ## Anti-Patterns
@@ -136,6 +147,7 @@ const { decision } = await claimBenefit(store, userId, "trial");
 - [ ] Support can see linked accounts (kinds, not hashes) and mark false positives.
 - [ ] Terms + Privacy updated, acceptance recorded with version, retention = `purge_account_signals()` schedule.
 - [ ] Test: two accounts, same card → second doesn't get the benefit; override restores it.
+- [ ] `refreshLists` scheduled; its report is logged/alerted when a source keeps being skipped.
 - [ ] Code ported/copied type-checks (`npm run typecheck` here) and tests pass (`npm test`).
 
 ## Related Skills

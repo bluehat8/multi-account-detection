@@ -45,6 +45,8 @@ Para aplicar la regla de una cuenta por persona y prevenir fraude usamos:
 - un identificador aleatorio de dispositivo guardado en tu navegador;
 - tu dirección IP.
 
+También comparamos el dominio de tu correo y tu dirección IP con listas públicas de proveedores de correo temporal, nodos de Tor, VPN y centros de datos. Un resultado positivo no cierra tu cuenta: solo puede hacer que una persona revise la activación de un beneficio gratuito.
+
 Guardamos estos datos **cifrados con un hash** (no en texto legible) y los usamos solo para seguridad, prevención de fraude y aplicación de nuestros Términos.
 
 ## Base legal

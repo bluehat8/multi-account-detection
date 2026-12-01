@@ -45,6 +45,8 @@ To enforce one account per person and prevent fraud, we use:
 - a random device identifier stored in your browser;
 - your IP address.
 
+We also check your email domain and IP address against public lists of temporary email providers, Tor exit nodes, VPNs and datacenters. A match never closes your account: it can only send the activation of a free benefit to human review.
+
 We store these **as hashes** (not readable text) and use them only for security, fraud prevention and enforcing our Terms.
 
 ## Legal basis

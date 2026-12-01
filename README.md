@@ -105,10 +105,11 @@ if (decision === "review") return holdTrialForReview();
 ```
 SKILL.md                         agent instructions (Agent Skills format)
 ports/                           AGENTS.md snippet and Cursor rule for agents without skills support
-src/                             normalize, signals, detect (scoring + gate), store (memory + Postgres)
-sql/001_multi_account.sql        migration: signals, grants, overrides, decisions, terms, purge
+src/                             normalize, signals, detect (scoring + gate), store (memory + Postgres),
+                                 lists (risk-list loader), risk (signup assessment)
+sql/001_multi_account.sql        migration: signals, grants, overrides, decisions, terms, risk lists, flags, purge
 integrations/                    Stripe & other gateways, OAuth, IP, browser device id
-test/detect.test.ts              node --test (Node ≥ 23.6)
+test/                            node --test (Node ≥ 23.6), Postgres tests on PGlite
 references/patterns.md           field-tested patterns (review UX, DB enforcement, CAPTCHA, webhooks…)
 templates/legal.{es,en}.md       Terms + Privacy clauses
 templates/emails.{es,en}.md      user emails: notice, benefit denied, review resolved, closure
@@ -126,3 +127,14 @@ npm run typecheck  # tsc --noEmit, strict
 
 - Not legal advice. Have the clauses reviewed for your jurisdiction, especially in regulated apps.
 - Disclose the signals in your privacy policy and keep retention periods aligned with `purge_account_signals()`.
+
+## Risk list sources
+
+Downloaded at runtime by `refreshLists()` into your database; not redistributed here.
+
+| List | Source | License |
+|---|---|---|
+| Disposable email domains | [disposable/disposable-email-domains](https://github.com/disposable/disposable-email-domains) (`domains_mx.txt`, not the strict lists) | MIT |
+| Disposable email domains | [disposable-email-domains/disposable-email-domains](https://github.com/disposable-email-domains/disposable-email-domains) | CC0 |
+| Tor exit nodes | [Tor Project bulk exit list](https://check.torproject.org/torbulkexitlist) | public |
+| VPN and datacenter ranges | [X4BNet/lists_vpn](https://github.com/X4BNet/lists_vpn) | MIT; built from IPLocate data (CC BY-SA 4.0, attribution required) |

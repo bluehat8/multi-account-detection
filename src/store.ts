@@ -1,5 +1,7 @@
 // Persistence port + two adapters: in-memory (tests, prototypes) and Postgres (any driver).
+import { BlockList, isIP } from "node:net";
 import type { Signal, SignalKind } from "./signals.ts";
+import { domainSuffixes, type IpKind, type RiskLists } from "./risk.ts";
 
 export interface Match {
   userId: string; // the OTHER account
@@ -41,9 +43,16 @@ export interface SignalStore {
   recordBenefit(userId: string, benefit: string): Promise<void>;
   revokeBenefit(userId: string, benefit: string): Promise<void>;
   logDecision(entry: DecisionLog): Promise<void>;
+  addFlags(userId: string, flags: string[]): Promise<void>;
+  flags(userId: string): Promise<string[]>;
 }
 
-export class MemoryStore implements SignalStore {
+const IP_KIND_ORDER: IpKind[] = ["tor", "vpn", "datacenter"];
+
+export class MemoryStore implements SignalStore, RiskLists {
+  risky = new Map<IpKind, BlockList>(IP_KIND_ORDER.map((k) => [k, new BlockList()]));
+  disposable = new Set<string>();
+  accountFlags = new Map<string, Set<string>>();
   signals = new Map<string, Set<string>>(); // "kind:hash" -> userIds
   firstSeen = new Map<string, number>(); // "kind:hash|user" -> epoch ms
   cleared = new Set<string>(); // "a|b" sorted pair
@@ -110,13 +119,34 @@ export class MemoryStore implements SignalStore {
   async logDecision(entry: DecisionLog) {
     this.decisions.push(entry);
   }
+  async addFlags(userId: string, flags: string[]) {
+    if (!this.accountFlags.has(userId)) this.accountFlags.set(userId, new Set());
+    for (const f of flags) this.accountFlags.get(userId)!.add(f);
+  }
+  async flags(userId: string) {
+    return [...(this.accountFlags.get(userId) ?? [])];
+  }
+  /** Test/prototype helper: "1.2.3.0/24" or a single IP. */
+  addRiskNetwork(kind: IpKind, network: string) {
+    const [ip, prefix] = network.split("/");
+    const type = isIP(ip) === 6 ? "ipv6" : "ipv4";
+    if (prefix) this.risky.get(kind)!.addSubnet(ip, Number(prefix), type);
+    else this.risky.get(kind)!.addAddress(ip, type);
+  }
+  async ipKind(ip: string) {
+    const type = isIP(ip) === 6 ? "ipv6" : "ipv4";
+    return IP_KIND_ORDER.find((k) => this.risky.get(k)!.check(ip, type)) ?? null;
+  }
+  async isDisposableDomain(domain: string) {
+    return domainSuffixes(domain).some((d) => this.disposable.has(d));
+  }
 }
 
 /** Matches node-postgres; wrap other drivers (postgres.js, Prisma $queryRawUnsafe, Drizzle) to this shape. */
 export type Query = (text: string, params: unknown[]) => Promise<{ rows: any[] }>;
 
 /** Tables and function come from sql/001_multi_account.sql. Connect as a role that bypasses its RLS. */
-export class PgStore implements SignalStore {
+export class PgStore implements SignalStore, RiskLists {
   private query: Query;
   constructor(query: Query) {
     this.query = query;
@@ -185,5 +215,31 @@ export class PgStore implements SignalStore {
       `insert into account_link_decisions (user_id, benefit, decision, score, links) values ($1, $2, $3, $4, $5::jsonb)`,
       [e.userId, e.benefit, e.decision, e.score, JSON.stringify(e.links)],
     );
+  }
+  async addFlags(userId: string, flags: string[]) {
+    if (!flags.length) return;
+    await this.query(
+      `insert into account_risk_flags (user_id, flag) select $1, unnest($2::text[]) on conflict do nothing`,
+      [userId, flags],
+    );
+  }
+  async flags(userId: string) {
+    const { rows } = await this.query(`select flag from account_risk_flags where user_id = $1`, [userId]);
+    return rows.map((r) => String(r.flag));
+  }
+  async ipKind(ip: string) {
+    if (!isIP(ip)) return null;
+    const { rows } = await this.query(
+      `select kind from risk_networks where network >>= $1::inet
+        order by array_position(array['tor','vpn','datacenter'], kind) limit 1`,
+      [ip],
+    );
+    return (rows[0]?.kind as IpKind | undefined) ?? null;
+  }
+  async isDisposableDomain(domain: string) {
+    const { rows } = await this.query(`select 1 from risk_domains where domain = any($1) limit 1`, [
+      domainSuffixes(domain),
+    ]);
+    return rows.length > 0;
   }
 }
