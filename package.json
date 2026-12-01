@@ -2,12 +2,13 @@
   "name": "multi-account-detection",
   "private": true,
   "type": "module",
-  "description": "Claude skill + reference code for one-account-per-person enforcement",
+  "description": "Agent skill + reference code for one-account-per-person enforcement",
   "scripts": {
     "test": "node --test \"test/*.test.ts\"",
     "typecheck": "tsc -p ."
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.2.17",
     "@types/node": "^24.0.0",
     "typescript": "^5.9.0"
   },

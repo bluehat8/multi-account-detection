@@ -77,10 +77,14 @@ const secret = process.env.SIGNALS_SECRET!;
 
 // signup
 await store.addSignals(user.id, buildSignals(secret, {
-  email: user.email,
-  phone: user.phone, defaultCountryCode: "505",
   deviceId: deviceIdFromHeaders(req.headers),
   ip: clientIp(req.headers, req.socket.remoteAddress, "cloudflare"),
+}));
+
+// only after the email is confirmed / the phone passed OTP (unverified values enable framing)
+await store.addSignals(user.id, buildSignals(secret, {
+  email: user.email,
+  phone: user.phone, defaultCountryCode: "505",
 }));
 
 // Stripe webhook (after stripe.webhooks.constructEvent)

@@ -85,6 +85,15 @@ test("review-level link holds the benefit for review", async () => {
   assert.equal((await checkBenefit(store, "b", "free_credits")).decision, "review"); // billing 40 + ip 10
 });
 
+test("concurrent claims by linked accounts: exactly one gets the benefit", async () => {
+  for (let run = 0; run < 20; run++) {
+    const store = await twoAccountsSameCard();
+    const results = await Promise.all([claimBenefit(store, "first", "trial"), claimBenefit(store, "second", "trial")]);
+    assert.equal(results.filter((r) => r.decision === "grant").length, 1);
+    assert.equal((await store.grantsFor(["first", "second"], "trial")).length, 1);
+  }
+});
+
 test("support false-positive override restores the benefit", async () => {
   const store = await twoAccountsSameCard();
   await claimBenefit(store, "first", "trial");

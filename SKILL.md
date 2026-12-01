@@ -51,12 +51,17 @@ Everything below lives next to this file. Copy what the project needs; adapt, do
 ### 3. Capture signals (server side, after the action succeeds)
 | Moment | Signals |
 |---|---|
-| Signup | email, phone (+ country code), document if collected, device id, IP, OAuth id |
+| Signup | device id, IP, OAuth id (+ provider-verified email) |
+| Email confirmed / phone OTP passed / ID verified | that email / phone / document — **never before** |
 | Login | device id, IP (cheap upsert; updates `last_seen_at`) |
 | Payment webhook (signature verified) | card fingerprint / BIN+last4+expiry, billing name + postal |
 | Admin edits identity fields | re-capture the edited fields |
 
 `await store.addSignals(userId, buildSignals(secret, input))`. Capture failures must not break signup or payment: log and continue.
+
+Why verified only: a typed, unverified phone (80) + ID number (100) lets an attacker register with a victim's identifiers, claim the trial first, and get the real person denied later. Unverified values may feed review queues, never `same_person`.
+
+**Multi-tenant apps** (each tenant's end users are detected separately): derive the secret per tenant (`HMAC(SIGNALS_SECRET, tenantId)`) so values never match across tenants, and make user ids globally unique (`tenantId:userId`). Otherwise tenants link and reveal each other's users.
 
 ### 4. Enforce at the benefit
 Right before granting a trial/credit/bonus:

@@ -63,8 +63,15 @@ export interface BenefitDecision {
 
 /** Who is linked to this user, after support-cleared false positives. */
 export async function linkedAccounts(store: SignalStore, userId: string, opts: DetectOptions = {}): Promise<Link[]> {
-  const [matches, cleared] = await Promise.all([store.findMatches(userId), store.falsePositives(userId)]);
+  const caps = { ...DEFAULT_SHARE_CAP, ...opts.shareCap };
+  const [matches, cleared] = await Promise.all([store.findMatches(userId, caps), store.falsePositives(userId)]);
   return scoreLinks(matches, opts).filter((l) => !cleared.has(l.userId));
+}
+
+function decide(links: Link[], held: Set<string>): BenefitDecision["decision"] {
+  if (links.some((l) => l.verdict === "same_person" && held.has(l.userId))) return "deny";
+  if (links.some((l) => held.has(l.userId))) return "review";
+  return "grant";
 }
 
 /**
@@ -79,24 +86,38 @@ export async function checkBenefit(
   opts: DetectOptions = {},
 ): Promise<BenefitDecision> {
   const links = (await linkedAccounts(store, userId, opts)).filter((l) => l.verdict !== "none");
-  const holders = links.length ? await store.usersWithBenefit(links.map((l) => l.userId), benefit) : [];
-  const held = new Set(holders);
-  const decision = links.some((l) => l.verdict === "same_person" && held.has(l.userId))
-    ? "deny"
-    : links.some((l) => held.has(l.userId))
-      ? "review"
-      : "grant";
+  const holders = links.length ? (await store.grantsFor(links.map((l) => l.userId), benefit)).map((g) => g.userId) : [];
+  const decision = decide(links, new Set(holders));
   await store.logDecision({ userId, benefit, decision, score: links[0]?.score ?? 0, links });
   return { decision, links, holders };
 }
 
 /**
- * checkBenefit + record the grant when allowed.
- * shortcut: check and record are not one transaction; two linked accounts claiming in the same
- * instant can both win. Wrap in a DB transaction with an advisory lock if that matters.
+ * checkBenefit + record the grant when allowed, safe against concurrent claims without transactions:
+ * record first, then re-check; among linked accounts the earliest grant (ties: lowest user id) keeps it,
+ * later ones are revoked. Each claim's insert precedes its own re-check, so the later claimer always sees the other.
  */
-export async function claimBenefit(store: SignalStore, userId: string, benefit: string, opts: DetectOptions = {}) {
-  const result = await checkBenefit(store, userId, benefit, opts);
-  if (result.decision === "grant") await store.recordBenefit(userId, benefit);
-  return result;
+export async function claimBenefit(
+  store: SignalStore,
+  userId: string,
+  benefit: string,
+  opts: DetectOptions = {},
+): Promise<BenefitDecision> {
+  const pre = await checkBenefit(store, userId, benefit, opts);
+  if (pre.decision !== "grant") return pre;
+  await store.recordBenefit(userId, benefit);
+
+  const grants = await store.grantsFor([userId, ...pre.links.map((l) => l.userId)], benefit);
+  const mine = grants.find((g) => g.userId === userId);
+  if (!mine) throw new Error("benefit grant was not recorded");
+  const earlier = grants
+    .filter((g) => g.userId !== userId)
+    .filter((g) => g.grantedAt < mine.grantedAt || (g.grantedAt === mine.grantedAt && g.userId < userId))
+    .map((g) => g.userId);
+  const decision = decide(pre.links, new Set(earlier));
+  if (decision === "grant") return pre;
+
+  await store.revokeBenefit(userId, benefit);
+  await store.logDecision({ userId, benefit, decision, score: pre.links[0]?.score ?? 0, links: pre.links });
+  return { decision, links: pre.links, holders: earlier };
 }

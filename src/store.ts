@@ -8,6 +8,11 @@ export interface Match {
   shareCount: number; // how many accounts in total hold this value
 }
 
+export interface Grant {
+  userId: string;
+  grantedAt: number; // monotonic order key (epoch µs in Postgres)
+}
+
 export interface DecisionLog {
   userId: string;
   benefit: string;
@@ -16,20 +21,25 @@ export interface DecisionLog {
   links: unknown;
 }
 
+export type ShareCaps = Partial<Record<SignalKind, number>>;
+
 export interface SignalStore {
   addSignals(userId: string, signals: Signal[]): Promise<void>;
-  findMatches(userId: string): Promise<Match[]>;
+  /** Values shared by more accounts than their cap must be skipped by the store itself (bounded work). */
+  findMatches(userId: string, caps: ShareCaps): Promise<Match[]>;
   falsePositives(userId: string): Promise<Set<string>>;
-  usersWithBenefit(userIds: string[], benefit: string): Promise<string[]>;
+  grantsFor(userIds: string[], benefit: string): Promise<Grant[]>;
   recordBenefit(userId: string, benefit: string): Promise<void>;
+  revokeBenefit(userId: string, benefit: string): Promise<void>;
   logDecision(entry: DecisionLog): Promise<void>;
 }
 
 export class MemoryStore implements SignalStore {
   signals = new Map<string, Set<string>>(); // "kind:hash" -> userIds
   cleared = new Set<string>(); // "a|b" sorted pair
-  grants = new Set<string>(); // "user|benefit"
+  grants = new Map<string, number>(); // "user|benefit" -> order
   decisions: DecisionLog[] = [];
+  private clock = 0;
 
   async addSignals(userId: string, signals: Signal[]) {
     for (const s of signals) {
@@ -38,11 +48,12 @@ export class MemoryStore implements SignalStore {
       this.signals.get(key)!.add(userId);
     }
   }
-  async findMatches(userId: string) {
+  async findMatches(userId: string, caps: ShareCaps) {
     const out: Match[] = [];
     for (const [key, users] of this.signals) {
       if (!users.has(userId)) continue;
       const [kind, valueHash] = key.split(":") as [SignalKind, string];
+      if (users.size > (caps[kind] ?? 1000)) continue;
       for (const other of users) {
         if (other !== userId) out.push({ userId: other, kind, valueHash, shareCount: users.size });
       }
@@ -61,11 +72,18 @@ export class MemoryStore implements SignalStore {
   markFalsePositive(a: string, b: string) {
     this.cleared.add([a, b].sort().join("|"));
   }
-  async usersWithBenefit(userIds: string[], benefit: string) {
-    return userIds.filter((u) => this.grants.has(`${u}|${benefit}`));
+  async grantsFor(userIds: string[], benefit: string) {
+    return userIds.flatMap((u) => {
+      const t = this.grants.get(`${u}|${benefit}`);
+      return t === undefined ? [] : [{ userId: u, grantedAt: t }];
+    });
   }
   async recordBenefit(userId: string, benefit: string) {
-    this.grants.add(`${userId}|${benefit}`);
+    const key = `${userId}|${benefit}`;
+    if (!this.grants.has(key)) this.grants.set(key, ++this.clock);
+  }
+  async revokeBenefit(userId: string, benefit: string) {
+    this.grants.delete(`${userId}|${benefit}`);
   }
   async logDecision(entry: DecisionLog) {
     this.decisions.push(entry);
@@ -75,7 +93,7 @@ export class MemoryStore implements SignalStore {
 /** Matches node-postgres; wrap other drivers (postgres.js, Prisma $queryRawUnsafe, Drizzle) to this shape. */
 export type Query = (text: string, params: unknown[]) => Promise<{ rows: any[] }>;
 
-/** Tables and function come from sql/001_multi_account.sql. */
+/** Tables and function come from sql/001_multi_account.sql. Connect as a role that bypasses its RLS. */
 export class PgStore implements SignalStore {
   private query: Query;
   constructor(query: Query) {
@@ -95,8 +113,11 @@ export class PgStore implements SignalStore {
       params,
     );
   }
-  async findMatches(userId: string) {
-    const { rows } = await this.query(`select * from find_signal_matches($1)`, [userId]);
+  async findMatches(userId: string, caps: ShareCaps) {
+    const { rows } = await this.query(`select * from find_signal_matches($1, $2::jsonb)`, [
+      userId,
+      JSON.stringify(caps),
+    ]);
     return rows.map((r) => ({
       userId: String(r.other_user_id),
       kind: r.kind,
@@ -113,18 +134,24 @@ export class PgStore implements SignalStore {
     );
     return new Set(rows.map((r) => String(r.other)));
   }
-  async usersWithBenefit(userIds: string[], benefit: string) {
+  async grantsFor(userIds: string[], benefit: string) {
     const { rows } = await this.query(
-      `select user_id from benefit_grants where benefit = $1 and user_id = any($2)`,
+      `select user_id, (extract(epoch from granted_at) * 1000000)::bigint as granted_us
+         from benefit_grants where benefit = $1 and user_id = any($2)`,
       [benefit, userIds],
     );
-    return rows.map((r) => String(r.user_id));
+    return rows.map((r) => ({ userId: String(r.user_id), grantedAt: Number(r.granted_us) }));
   }
   async recordBenefit(userId: string, benefit: string) {
+    // clock_timestamp(), not now(): concurrent claims must get distinct, real-time order keys
     await this.query(
-      `insert into benefit_grants (user_id, benefit) values ($1, $2) on conflict do nothing`,
+      `insert into benefit_grants (user_id, benefit, granted_at) values ($1, $2, clock_timestamp())
+       on conflict do nothing`,
       [userId, benefit],
     );
+  }
+  async revokeBenefit(userId: string, benefit: string) {
+    await this.query(`delete from benefit_grants where user_id = $1 and benefit = $2`, [userId, benefit]);
   }
   async logDecision(e: DecisionLog) {
     await this.query(

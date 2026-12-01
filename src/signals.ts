@@ -18,6 +18,8 @@ export interface Signal {
   valueHash: string;
 }
 
+// email, phone and document must be VERIFIED (confirmed email, OTP, KYC). Unverified values let an
+// attacker plant a victim's identifiers and get the real person denied a benefit.
 export interface SignalInput {
   email?: string | null;
   phone?: string | null;

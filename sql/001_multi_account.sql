@@ -21,7 +21,8 @@ create table if not exists benefit_grants (
   primary key (user_id, benefit)
 );
 
--- Grants are evidence: rows can't be rewritten (deletes still happen through the account cascade).
+-- Grants are evidence: rows can't be rewritten. Deletes happen only through the account cascade
+-- and claimBenefit's race guard (the backend role); clients have no access at all (see RLS below).
 create or replace function benefit_grants_immutable() returns trigger language plpgsql as $$
 begin
   raise exception 'benefit_grants rows are permanent';
@@ -64,22 +65,33 @@ create table if not exists account_link_decisions (
 create index if not exists account_link_decisions_user_idx on account_link_decisions (user_id, created_at desc);
 
 -- Other accounts sharing any signal with p_user_id, plus how many accounts share each value.
-create or replace function find_signal_matches(p_user_id text)
+-- p_caps = {"ip":20,"device":10,...}: a value held by more accounts than its cap (default 1000) is
+-- skipped. Counting stops at cap+1 index rows, so a hot value (CGNAT IP, planted device id)
+-- costs bounded work instead of returning every account that shares it.
+drop function if exists find_signal_matches(text);
+create or replace function find_signal_matches(p_user_id text, p_caps jsonb default '{}')
 returns table (other_user_id text, kind text, value_hash text, share_count bigint)
 language sql stable as $$
   with mine as (
-    select kind, value_hash from account_signals where user_id = p_user_id
-  ), shared as (
-    select s.user_id, s.kind, s.value_hash
-      from account_signals s
-      join mine m on m.kind = s.kind and m.value_hash = s.value_hash
-  ), counts as (
-    select kind, value_hash, count(*) as share_count from shared group by kind, value_hash
+    select m.kind, m.value_hash, coalesce((p_caps ->> m.kind)::int, 1000) as cap
+      from account_signals m
+     where m.user_id = p_user_id
+  ), sized as (
+    select mine.kind, mine.value_hash, c.n
+      from mine
+     cross join lateral (
+       select count(*) as n from (
+         select 1 from account_signals s
+          where s.kind = mine.kind and s.value_hash = mine.value_hash
+          limit mine.cap + 1
+       ) x
+     ) c
+     where c.n <= mine.cap
   )
-  select sh.user_id, sh.kind, sh.value_hash, c.share_count
-    from shared sh
-    join counts c using (kind, value_hash)
-   where sh.user_id <> p_user_id;
+  select s.user_id, s.kind, s.value_hash, sized.n
+    from sized
+    join account_signals s on s.kind = sized.kind and s.value_hash = sized.value_hash
+   where s.user_id <> p_user_id;
 $$;
 
 -- Support view: everything linked to one account, strongest first.
@@ -94,7 +106,26 @@ returns void language sql as $$
   delete from account_link_decisions where created_at < now() - interval '2 years';
 $$;
 
--- Lock these down: only the backend (service role) should touch them.
--- Supabase/InsForge: enable RLS with no policies for anon/authenticated, e.g.
---   alter table account_signals enable row level security;  (repeat for each table)
--- revoke execute on function find_signal_matches(text) from public;
+-- Backend-only. On Supabase/InsForge/PostgREST-style platforms, tables in "public" are reachable
+-- by client roles by default: without this, any signed-in user could read who is linked to whom,
+-- mark their own link as a false positive, or delete a grant to claim a benefit again.
+-- RLS with no policies denies every role except the table owner and BYPASSRLS roles (service_role).
+-- Plain Postgres with a non-owner app role: give that role BYPASSRLS or add a policy for it.
+alter table account_signals        enable row level security;
+alter table benefit_grants         enable row level security;
+alter table account_link_overrides enable row level security;
+alter table account_link_decisions enable row level security;
+alter table terms_acceptances      enable row level security;
+revoke all on account_signals, benefit_grants, account_link_overrides, account_link_decisions, terms_acceptances from public;
+revoke execute on function find_signal_matches(text, jsonb), purge_account_signals() from public;
+do $$
+declare r text;
+begin
+  foreach r in array array['anon', 'authenticated'] loop
+    if exists (select 1 from pg_roles where rolname = r) then
+      execute format('revoke all on account_signals, benefit_grants, account_link_overrides, account_link_decisions, terms_acceptances from %I', r);
+      execute format('revoke all on sequence account_link_decisions_id_seq from %I', r);
+      execute format('revoke execute on function find_signal_matches(text, jsonb), purge_account_signals() from %I', r);
+    end if;
+  end loop;
+end $$;
