@@ -1,64 +1,86 @@
 // Scoring and the benefit gate: the only place that decides.
 import type { SignalKind } from "./signals.ts";
-import type { Match, SignalStore } from "./store.ts";
+import type { Match, ShareCaps, SignalStore, VelocityRule } from "./store.ts";
 
-export const DEFAULT_WEIGHTS: Record<SignalKind, number> = {
-  card: 100,
-  oauth: 100,
-  document: 100,
-  phone: 80,
-  card_partial: 70,
-  device: 50,
-  email: 50,
-  billing: 40,
-  ip: 10,
+/**
+ * Probability that two accounts sharing ONE value of this kind (and only those two) are the same person.
+ * Combined per pair with noisy-OR: P = 1 − Π(1 − pᵢ). Many weak signals never add up to certainty
+ * the way additive points did, and one strong signal is enough on its own.
+ */
+export const DEFAULT_CONFIDENCE: Record<SignalKind, number> = {
+  oauth: 0.97,
+  card: 0.95,
+  document: 0.95,
+  email: 0.9, // normalized match = same mailbox (dots/+tags)
+  phone: 0.85,
+  card_partial: 0.8,
+  device: 0.6,
+  billing: 0.45,
+  email_stem: 0.3, // near-duplicate email (agustin.amaya / agustin.catarsis)
+  ip: 0.15,
 };
 
-/** A value shared by more accounts than this is noise (office Wi-Fi, CGNAT, family card). */
-export const DEFAULT_SHARE_CAP: Partial<Record<SignalKind, number>> = { ip: 20, device: 10, billing: 5 };
+/** Kinds that identify a person. Crowding them is MORE suspicious (one card on 5 accounts), so they don't fade. */
+export const STRONG_KINDS: ReadonlySet<SignalKind> = new Set(["oauth", "card", "document", "email", "phone", "card_partial"]);
+
+/** Hard cost/noise caps: a value held by more accounts than this is skipped (office Wi-Fi, CGNAT, common names). */
+export const DEFAULT_SHARE_CAP: ShareCaps = { ip: 20, device: 10, billing: 5, email_stem: 50 };
+
+/** Bursts: more than `max` accounts first seen with the same value inside the window → review, never auto-grant. */
+export const DEFAULT_VELOCITY: VelocityRule[] = [
+  { kind: "device", windowSeconds: 86_400, max: 3 },
+  { kind: "ip", windowSeconds: 3_600, max: 10 },
+  { kind: "card", windowSeconds: 7 * 86_400, max: 3 },
+  { kind: "card_partial", windowSeconds: 7 * 86_400, max: 3 },
+];
 
 export interface DetectOptions {
-  weights?: Partial<Record<SignalKind, number>>;
-  shareCap?: Partial<Record<SignalKind, number>>;
-  samePersonAt?: number; // default 100
-  reviewAt?: number; // default 50
+  confidence?: Partial<Record<SignalKind, number>>;
+  shareCap?: ShareCaps;
+  samePersonAt?: number; // percent, default 90
+  reviewAt?: number; // percent, default 60
+  velocity?: VelocityRule[]; // [] disables
+  maxClusterSize?: number; // default 25
 }
 
 export interface Link {
   userId: string;
-  score: number;
+  score: number; // 0–100, noisy-OR probability
   kinds: SignalKind[];
   verdict: "same_person" | "review" | "none";
 }
 
-export function scoreLinks(matches: Match[], opts: DetectOptions = {}): Link[] {
-  const weights = { ...DEFAULT_WEIGHTS, ...opts.weights };
-  const cap = { ...DEFAULT_SHARE_CAP, ...opts.shareCap };
-  const same = opts.samePersonAt ?? 100;
-  const review = opts.reviewAt ?? 50;
+/** Weak signals fade with crowding: shared by n accounts → p / √(n−1). */
+function matchConfidence(m: Match, base: number): number {
+  return STRONG_KINDS.has(m.kind) ? base : base / Math.sqrt(Math.max(1, m.shareCount - 1));
+}
 
-  const kindsByUser = new Map<string, Set<SignalKind>>();
+export function scoreLinks(matches: Match[], opts: DetectOptions = {}): Link[] {
+  const conf = { ...DEFAULT_CONFIDENCE, ...opts.confidence };
+  const cap = { ...DEFAULT_SHARE_CAP, ...opts.shareCap };
+  const same = opts.samePersonAt ?? 90;
+  const review = opts.reviewAt ?? 60;
+
+  const byUser = new Map<string, { miss: number; kinds: Set<SignalKind>; seen: Set<string> }>();
   for (const m of matches) {
     const limit = cap[m.kind];
     if (limit !== undefined && m.shareCount > limit) continue;
-    if (!kindsByUser.has(m.userId)) kindsByUser.set(m.userId, new Set());
-    kindsByUser.get(m.userId)!.add(m.kind);
+    let u = byUser.get(m.userId);
+    if (!u) byUser.set(m.userId, (u = { miss: 1, kinds: new Set(), seen: new Set() }));
+    const key = `${m.kind}:${m.valueHash}`;
+    if (u.seen.has(key)) continue;
+    u.seen.add(key);
+    u.kinds.add(m.kind);
+    u.miss *= 1 - matchConfidence(m, conf[m.kind] ?? 0);
   }
 
-  return [...kindsByUser]
-    .map(([userId, set]) => {
-      const kinds = [...set].sort();
-      const score = kinds.reduce((s, k) => s + (weights[k] ?? 0), 0);
+  return [...byUser]
+    .map(([userId, u]) => {
+      const score = Math.round((1 - u.miss) * 100);
       const verdict: Link["verdict"] = score >= same ? "same_person" : score >= review ? "review" : "none";
-      return { userId, score, kinds, verdict };
+      return { userId, score, kinds: [...u.kinds].sort(), verdict };
     })
     .sort((a, b) => b.score - a.score);
-}
-
-export interface BenefitDecision {
-  decision: "grant" | "deny" | "review";
-  links: Link[]; // linked accounts considered (false positives removed)
-  holders: string[]; // linked accounts that already received this benefit
 }
 
 /** Who is linked to this user, after support-cleared false positives. */
@@ -68,16 +90,64 @@ export async function linkedAccounts(store: SignalStore, userId: string, opts: D
   return scoreLinks(matches, opts).filter((l) => !cleared.has(l.userId));
 }
 
-function decide(links: Link[], held: Set<string>): BenefitDecision["decision"] {
+/**
+ * Everyone transitively "same person" with this user (A~B by card, B~C by phone ⇒ A~C), excluding the user.
+ * Only same_person links backed by a strong kind are followed, so shared IPs/devices can't snowball one giant group.
+ * Bounded by maxClusterSize (one store query per member visited).
+ */
+export async function samePersonCluster(store: SignalStore, userId: string, opts: DetectOptions = {}): Promise<string[]> {
+  const max = opts.maxClusterSize ?? 25;
+  const seen = new Set([userId]);
+  const queue = [userId];
+  while (queue.length && seen.size <= max) {
+    const current = queue.shift()!;
+    for (const l of await linkedAccounts(store, current, opts)) {
+      const strong = l.verdict === "same_person" && l.kinds.some((k) => STRONG_KINDS.has(k));
+      if (strong && !seen.has(l.userId) && seen.size <= max) {
+        seen.add(l.userId);
+        queue.push(l.userId);
+      }
+    }
+  }
+  seen.delete(userId);
+  return [...seen];
+}
+
+export interface Burst {
+  kind: SignalKind;
+  count: number;
+  max: number;
+  windowSeconds: number;
+}
+
+export interface BenefitDecision {
+  decision: "grant" | "deny" | "review";
+  links: Link[]; // direct links at review level or above (false positives removed)
+  cluster: string[]; // transitive same-person accounts
+  holders: string[]; // linked/cluster accounts that already received this benefit
+  bursts: Burst[]; // velocity rules exceeded
+}
+
+function decide(links: Link[], cluster: Set<string>, held: Set<string>, bursts: Burst[]): BenefitDecision["decision"] {
+  if ([...cluster].some((u) => held.has(u))) return "deny";
   if (links.some((l) => l.verdict === "same_person" && held.has(l.userId))) return "deny";
   if (links.some((l) => held.has(l.userId))) return "review";
-  return "grant";
+  return bursts.length ? "review" : "grant";
+}
+
+async function bursts(store: SignalStore, userId: string, rules: VelocityRule[]): Promise<Burst[]> {
+  if (!rules.length) return [];
+  const counts = await store.velocity(userId, rules);
+  return rules.flatMap((r) => {
+    const count = counts.filter((c) => c.kind === r.kind).reduce((m, c) => Math.max(m, c.count), 0);
+    return count > r.max ? [{ kind: r.kind, count, max: r.max, windowSeconds: r.windowSeconds }] : [];
+  });
 }
 
 /**
  * Gate a free/subsidized benefit (trial, free credits, referral bonus, intro price).
- * The first account keeps it; a later same-person account is denied; a likely one goes to review.
- * Never use this to block login or paid usage.
+ * The first account of a person keeps it; later same-person accounts (direct or transitive) are denied;
+ * likely ones and signup bursts go to review. Never use this to block login or paid usage.
  */
 export async function checkBenefit(
   store: SignalStore,
@@ -85,11 +155,17 @@ export async function checkBenefit(
   benefit: string,
   opts: DetectOptions = {},
 ): Promise<BenefitDecision> {
-  const links = (await linkedAccounts(store, userId, opts)).filter((l) => l.verdict !== "none");
-  const holders = links.length ? (await store.grantsFor(links.map((l) => l.userId), benefit)).map((g) => g.userId) : [];
-  const decision = decide(links, new Set(holders));
-  await store.logDecision({ userId, benefit, decision, score: links[0]?.score ?? 0, links });
-  return { decision, links, holders };
+  const [direct, cluster, burst] = await Promise.all([
+    linkedAccounts(store, userId, opts),
+    samePersonCluster(store, userId, opts),
+    bursts(store, userId, opts.velocity ?? DEFAULT_VELOCITY),
+  ]);
+  const links = direct.filter((l) => l.verdict !== "none");
+  const candidates = [...new Set([...links.map((l) => l.userId), ...cluster])];
+  const holders = candidates.length ? (await store.grantsFor(candidates, benefit)).map((g) => g.userId) : [];
+  const decision = decide(links, new Set(cluster), new Set(holders), burst);
+  await store.logDecision({ userId, benefit, decision, score: links[0]?.score ?? 0, links: { links, cluster, burst } });
+  return { decision, links, cluster, holders, bursts: burst };
 }
 
 /**
@@ -107,17 +183,18 @@ export async function claimBenefit(
   if (pre.decision !== "grant") return pre;
   await store.recordBenefit(userId, benefit);
 
-  const grants = await store.grantsFor([userId, ...pre.links.map((l) => l.userId)], benefit);
+  const others = [...new Set([...pre.links.map((l) => l.userId), ...pre.cluster])];
+  const grants = await store.grantsFor([userId, ...others], benefit);
   const mine = grants.find((g) => g.userId === userId);
   if (!mine) throw new Error("benefit grant was not recorded");
   const earlier = grants
     .filter((g) => g.userId !== userId)
     .filter((g) => g.grantedAt < mine.grantedAt || (g.grantedAt === mine.grantedAt && g.userId < userId))
     .map((g) => g.userId);
-  const decision = decide(pre.links, new Set(earlier));
+  const decision = decide(pre.links, new Set(pre.cluster), new Set(earlier), []);
   if (decision === "grant") return pre;
 
   await store.revokeBenefit(userId, benefit);
-  await store.logDecision({ userId, benefit, decision, score: pre.links[0]?.score ?? 0, links: pre.links });
-  return { decision, links: pre.links, holders: earlier };
+  await store.logDecision({ userId, benefit, decision, score: pre.links[0]?.score ?? 0, links: pre });
+  return { ...pre, decision, holders: earlier };
 }

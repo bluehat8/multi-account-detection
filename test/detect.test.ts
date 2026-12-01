@@ -1,9 +1,9 @@
 // Run: node --test test/   (Node 23.6+ strips TS types natively; older: npx tsx --test test/)
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { normalizeDocument, normalizeEmail, normalizeIp, normalizePhone } from "../src/normalize.ts";
+import { emailStem, normalizeDocument, normalizeEmail, normalizeIp, normalizePhone } from "../src/normalize.ts";
 import { buildSignals } from "../src/signals.ts";
-import { checkBenefit, claimBenefit, scoreLinks } from "../src/detect.ts";
+import { checkBenefit, claimBenefit, linkedAccounts, scoreLinks } from "../src/detect.ts";
 import { MemoryStore } from "../src/store.ts";
 import { partialCardSignals, stripeSignals } from "../integrations/payments.ts";
 import { clientIp, oauthSignals } from "../integrations/identity.ts";
@@ -78,11 +78,64 @@ test("first account keeps the trial, the linked second one is denied", async () 
 
 test("review-level link holds the benefit for review", async () => {
   const store = new MemoryStore();
-  await store.addSignals("a", buildSignals(SECRET, { billing: { name: "José Pérez", postalCode: "11001" } }));
-  await store.addSignals("b", buildSignals(SECRET, { billing: { name: "jose perez", postalCode: "11001" }, ip: "198.51.100.4" }));
-  await store.addSignals("a", buildSignals(SECRET, { ip: "198.51.100.4" }));
+  const device = "0b9a7c56-1f2e-4d3c-8b7a-6e5f4d3c2b1a";
+  await store.addSignals("a", buildSignals(SECRET, { billing: { name: "José Pérez", postalCode: "11001" }, deviceId: device }));
+  await store.addSignals("b", buildSignals(SECRET, { billing: { name: "perez jose", postalCode: "11001" }, deviceId: device }));
   await store.recordBenefit("a", "free_credits");
-  assert.equal((await checkBenefit(store, "b", "free_credits")).decision, "review"); // billing 40 + ip 10
+  assert.equal((await checkBenefit(store, "b", "free_credits")).decision, "review"); // 1 − 0.55·0.4 = 78%
+});
+
+test("noisy-OR: weak signals fade with crowding, strong ones don't", () => {
+  const score = (kind: any, shareCount: number) =>
+    scoreLinks([{ userId: "x", kind, valueHash: "h", shareCount }], { shareCap: { ip: 1000, device: 1000 } })[0].score;
+  assert.equal(score("device", 2), 60);
+  assert.equal(score("device", 5), 30); // 0.6 / √4
+  assert.equal(score("card", 2), 95);
+  assert.equal(score("card", 6), 95); // one card on 6 accounts is MORE suspicious, not less
+  const many = scoreLinks(
+    ["ip", "billing", "email_stem"].map((kind, i) => ({ userId: "x", kind: kind as any, valueHash: `h${i}`, shareCount: 2 })),
+  )[0];
+  assert.equal(many.score, 67); // 1 − .85·.55·.7: weak signals pile up to review, never to same_person
+  assert.equal(many.verdict, "review");
+});
+
+test("near-duplicate emails link through the stem key", async () => {
+  assert.equal(emailStem("Agustin.Amaya+x@gmail.com"), "agustin");
+  assert.equal(emailStem("g.ab@x.com"), null);
+  const store = new MemoryStore();
+  const device = "11111111-2222-4333-8444-555555555555";
+  await store.addSignals("a", buildSignals(SECRET, { email: "agustin.amaya@gmail.com", deviceId: device }));
+  await store.addSignals("b", buildSignals(SECRET, { email: "agustin.catarsis@gmail.com", deviceId: device }));
+  const [link] = await linkedAccounts(store, "a");
+  assert.deepEqual(link.kinds, ["device", "email_stem"]);
+  assert.equal(link.verdict, "review"); // 1 − .4·.7 = 72%
+});
+
+test("transitive same person: A~B by card, B~C by email ⇒ C denied when A holds the trial", async () => {
+  const store = new MemoryStore();
+  await store.addSignals("A", buildSignals(SECRET, { cardFingerprint: "fp_a" }));
+  await store.addSignals("B", buildSignals(SECRET, { cardFingerprint: "fp_a", email: "b.person@gmail.com" }));
+  await store.addSignals("C", buildSignals(SECRET, { email: "bperson+promo@gmail.com" }));
+  await claimBenefit(store, "A", "trial");
+  const c = await claimBenefit(store, "C", "trial");
+  assert.equal(c.decision, "deny");
+  assert.deepEqual(c.cluster.sort(), ["A", "B"]);
+  assert.deepEqual(c.holders, ["A"]);
+});
+
+test("a shared phone alone is review, not same person (families share phones)", () => {
+  const [l] = scoreLinks([{ userId: "x", kind: "phone", valueHash: "h", shareCount: 2 }]);
+  assert.equal(l.verdict, "review");
+});
+
+test("signup burst on one device goes to review even without a holder", async () => {
+  const store = new MemoryStore();
+  const device = "99999999-2222-4333-8444-555555555555";
+  for (const u of ["u1", "u2", "u3", "u4"]) await store.addSignals(u, buildSignals(SECRET, { deviceId: device }));
+  const r = await claimBenefit(store, "u4", "trial");
+  assert.equal(r.decision, "review");
+  assert.deepEqual(r.bursts.map((b) => [b.kind, b.count]), [["device", 4]]);
+  assert.equal((await claimBenefit(store, "u4", "trial", { velocity: [] })).decision, "grant");
 });
 
 test("concurrent claims by linked accounts: exactly one gets the benefit", async () => {

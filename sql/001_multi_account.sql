@@ -5,7 +5,7 @@
 create table if not exists account_signals (
   user_id       text        not null,
   kind          text        not null check (kind in
-                  ('card','card_partial','oauth','document','phone','email','device','billing','ip')),
+                  ('card','card_partial','oauth','document','phone','email','email_stem','device','billing','ip')),
   value_hash    text        not null,             -- HMAC-SHA256(secret, kind:normalized_value), hex
   created_at    timestamptz not null default now(),
   last_seen_at  timestamptz not null default now(),
@@ -94,6 +94,25 @@ language sql stable as $$
    where s.user_id <> p_user_id;
 $$;
 
+-- Velocity: for each of the user's values whose kind has a window in p_windows ({"device":86400,...}),
+-- how many accounts were first seen with that value inside the window (bounded at 1001).
+-- Uses created_at = first time that account presented the value.
+create or replace function signal_velocity(p_user_id text, p_windows jsonb)
+returns table (kind text, value_hash text, recent bigint)
+language sql stable as $$
+  select m.kind, m.value_hash, c.n
+    from account_signals m
+   cross join lateral (
+     select count(*) as n from (
+       select 1 from account_signals s
+        where s.kind = m.kind and s.value_hash = m.value_hash
+          and s.created_at >= now() - make_interval(secs => (p_windows ->> m.kind)::int)
+        limit 1001
+     ) x
+   ) c
+   where m.user_id = p_user_id and p_windows ? m.kind;
+$$;
+
 -- Support view: everything linked to one account, strongest first.
 -- select * from find_signal_matches('<user id>') order by kind;
 
@@ -117,7 +136,7 @@ alter table account_link_overrides enable row level security;
 alter table account_link_decisions enable row level security;
 alter table terms_acceptances      enable row level security;
 revoke all on account_signals, benefit_grants, account_link_overrides, account_link_decisions, terms_acceptances from public;
-revoke execute on function find_signal_matches(text, jsonb), purge_account_signals() from public;
+revoke execute on function find_signal_matches(text, jsonb), signal_velocity(text, jsonb), purge_account_signals() from public;
 do $$
 declare r text;
 begin
@@ -125,7 +144,7 @@ begin
     if exists (select 1 from pg_roles where rolname = r) then
       execute format('revoke all on account_signals, benefit_grants, account_link_overrides, account_link_decisions, terms_acceptances from %I', r);
       execute format('revoke all on sequence account_link_decisions_id_seq from %I', r);
-      execute format('revoke execute on function find_signal_matches(text, jsonb), purge_account_signals() from %I', r);
+      execute format('revoke execute on function find_signal_matches(text, jsonb), signal_velocity(text, jsonb), purge_account_signals() from %I', r);
     end if;
   end loop;
 end $$;

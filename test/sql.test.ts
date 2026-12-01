@@ -57,3 +57,18 @@ test("concurrent linked claims on Postgres: exactly one grant survives", async (
   assert.equal((await db.query<{ n: number }>(`select count(*)::int as n from benefit_grants`)).rows[0]!.n, 1);
   await assert.rejects(db.query(`update benefit_grants set benefit = 'x'`), /permanent/);
 });
+
+test("Phase 1 on Postgres: velocity window, email stem, transitive cluster", async () => {
+  const { db, store } = await fresh();
+  const device = "99999999-2222-4333-8444-555555555555";
+  for (const u of ["u1", "u2", "u3", "u4"]) await store.addSignals(u, buildSignals(SECRET, { deviceId: device }));
+  await db.exec(`update account_signals set created_at = now() - interval '2 days' where user_id = 'u1'`);
+  const v = await store.velocity("u4", [{ kind: "device", windowSeconds: 86_400, max: 3 }]);
+  assert.deepEqual(v, [{ kind: "device", count: 3 }]); // u1 is outside the 24h window
+
+  await store.addSignals("A", buildSignals(SECRET, { cardFingerprint: "fp_a" }));
+  await store.addSignals("B", buildSignals(SECRET, { cardFingerprint: "fp_a", email: "b.person@gmail.com" }));
+  await store.addSignals("C", buildSignals(SECRET, { email: "bperson+promo@gmail.com" }));
+  await claimBenefit(store, "A", "trial");
+  assert.equal((await claimBenefit(store, "C", "trial")).decision, "deny");
+});

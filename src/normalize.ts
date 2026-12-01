@@ -15,6 +15,16 @@ export function normalizeEmail(raw: string): string {
 }
 
 /**
+ * Blocking key for near-duplicate emails, so links survive hashing without fuzzy compare:
+ * the first alphabetic token (≥ 4 letters) of the local part. agustin.amaya@ / agustin.catarsis@ → "agustin".
+ * Common stems (john, maria) are handled by the email_stem share cap and crowding decay.
+ */
+export function emailStem(raw: string): string | null {
+  const local = raw.trim().toLowerCase().split("@")[0].split("+")[0];
+  return local.split(/[^a-z]+/).find((t) => t.length >= 4) ?? null;
+}
+
+/**
  * Canonical "+<digits>" phone. Numbers without "+"/"00" get defaultCountryCode.
  * shortcut: no per-country length validation; use libphonenumber-js if the project already has it.
  */
@@ -35,15 +45,17 @@ export function normalizeDocument(raw: string): string {
   return raw.toUpperCase().replace(/[\s.\-_/]/g, "");
 }
 
-/** Billing identity: accent-free lowercase name + postal code. */
+/** Billing identity: accent-free lowercase name tokens in any order + postal code. */
 export function normalizeBilling(name: string, postalCode = ""): string {
   const n = name
     .normalize("NFD")
     .replace(/\p{Diacritic}/gu, "")
     .toLowerCase()
     .replace(/[^a-z0-9 ]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+    .split(" ")
+    .filter(Boolean)
+    .sort() // "Pérez José" = "jose perez"
+    .join(" ");
   return `${n}|${postalCode.replace(/\s/g, "").toUpperCase()}`;
 }
 

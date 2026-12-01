@@ -23,7 +23,7 @@ Everything below lives next to this file. Copy what the project needs; adapt, do
 |---|---|
 | `src/normalize.ts` | email (gmail dots, +tags), phone (E.164-ish), ID document, billing name, IP (IPv6 → /64) |
 | `src/signals.ts` | `buildSignals(secret, input)` → HMAC-hashed signals; raw values never stored |
-| `src/detect.ts` | weights, share caps, `scoreLinks`, `linkedAccounts`, `checkBenefit`, `claimBenefit` |
+| `src/detect.ts` | noisy-OR confidences, crowding decay, share caps, velocity rules, `scoreLinks`, `linkedAccounts`, `samePersonCluster`, `checkBenefit`, `claimBenefit` |
 | `src/store.ts` | `SignalStore` port, `MemoryStore`, `PgStore(query)` for any Postgres driver |
 | `sql/001_multi_account.sql` | tables, `find_signal_matches()`, permanent grants, terms acceptance, retention purge |
 | `integrations/payments.ts` | Stripe (PaymentMethod / Charge / PaymentIntent) and BIN+last4+expiry for gateways without fingerprints |
@@ -94,10 +94,14 @@ CAPTCHA verified server-side on signup, signup/login rate limit per IP, email co
 Port or run `test/detect.test.ts`. Add one integration test for the real enforcement point: two accounts with the same card → second one doesn't get the trial; a false-positive override restores it.
 
 ## Defaults (tune per product)
-- Weights: card 100, oauth 100, document 100, phone 80, card_partial 70, device 50, email 50, billing 40, ip 10.
-- Verdict: ≥ 100 same person, 50–99 review, < 50 ignore. IP alone never acts.
-- Share caps: a value held by more than 20 accounts (IP), 10 (device) or 5 (billing) is ignored as noise.
-- Where families legitimately share a phone/ID/card (schools, clinics, household plans), lower that signal or send it to review instead of deny.
+- **Scoring = noisy-OR**: each shared value is a probability that the pair is one person; P = 1 − Π(1 − pᵢ), shown as 0–100. Confidence: oauth .97, card .95, document .95, email .90, phone .85, card_partial .80, device .60, billing .45, email_stem .30, ip .15.
+- **Crowding**: weak kinds (device, billing, email_stem, ip) fade as p/√(n−1) when n accounts share the value; strong kinds don't (one card on 6 accounts is more suspicious, not less).
+- **Verdict**: ≥ 90 same person, 60–89 review, < 60 ignore. Weak signals alone can reach review, never same person. A shared phone alone is review (families share phones).
+- **Clusters**: same-person links backed by a strong kind are followed transitively (A~B card, B~C email ⇒ A~C), max 25 accounts. A benefit held anywhere in the cluster denies it.
+- **Near-duplicate emails**: `email_stem` (first alphabetic token ≥ 4 letters of the local part) links agustin.amaya / agustin.catarsis without un-hashing anything.
+- **Velocity**: > 3 accounts first seen on one device in 24h, > 10 on one IP in 1h, > 3 on one card in 7 days → review, even with no holder. `velocity: []` disables.
+- **Share caps** (cost + noise): ip 20, device 10, billing 5, email_stem 50.
+- Where families legitimately share a phone/ID/card (schools, clinics, household plans), lower that confidence or keep it at review.
 
 ## Anti-Patterns
 

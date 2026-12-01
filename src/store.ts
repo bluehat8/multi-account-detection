@@ -23,11 +23,20 @@ export interface DecisionLog {
 
 export type ShareCaps = Partial<Record<SignalKind, number>>;
 
+/** One rule per kind: at most `max` accounts first seen with the same value within the window. */
+export interface VelocityRule {
+  kind: SignalKind;
+  windowSeconds: number;
+  max: number;
+}
+
 export interface SignalStore {
   addSignals(userId: string, signals: Signal[]): Promise<void>;
   /** Values shared by more accounts than their cap must be skipped by the store itself (bounded work). */
   findMatches(userId: string, caps: ShareCaps): Promise<Match[]>;
   falsePositives(userId: string): Promise<Set<string>>;
+  /** For each of the user's values covered by a rule: accounts (incl. this one) first seen with it inside the window. */
+  velocity(userId: string, rules: VelocityRule[]): Promise<{ kind: SignalKind; count: number }[]>;
   grantsFor(userIds: string[], benefit: string): Promise<Grant[]>;
   recordBenefit(userId: string, benefit: string): Promise<void>;
   revokeBenefit(userId: string, benefit: string): Promise<void>;
@@ -36,6 +45,7 @@ export interface SignalStore {
 
 export class MemoryStore implements SignalStore {
   signals = new Map<string, Set<string>>(); // "kind:hash" -> userIds
+  firstSeen = new Map<string, number>(); // "kind:hash|user" -> epoch ms
   cleared = new Set<string>(); // "a|b" sorted pair
   grants = new Map<string, number>(); // "user|benefit" -> order
   decisions: DecisionLog[] = [];
@@ -46,7 +56,19 @@ export class MemoryStore implements SignalStore {
       const key = `${s.kind}:${s.valueHash}`;
       if (!this.signals.has(key)) this.signals.set(key, new Set());
       this.signals.get(key)!.add(userId);
+      if (!this.firstSeen.has(`${key}|${userId}`)) this.firstSeen.set(`${key}|${userId}`, Date.now());
     }
+  }
+  async velocity(userId: string, rules: VelocityRule[]) {
+    const out: { kind: SignalKind; count: number }[] = [];
+    for (const [key, users] of this.signals) {
+      const rule = users.has(userId) && rules.find((r) => key.startsWith(`${r.kind}:`));
+      if (!rule) continue;
+      const since = Date.now() - rule.windowSeconds * 1000;
+      const count = [...users].filter((u) => (this.firstSeen.get(`${key}|${u}`) ?? 0) >= since).length;
+      out.push({ kind: rule.kind, count });
+    }
+    return out;
   }
   async findMatches(userId: string, caps: ShareCaps) {
     const out: Match[] = [];
@@ -133,6 +155,11 @@ export class PgStore implements SignalStore {
       [userId],
     );
     return new Set(rows.map((r) => String(r.other)));
+  }
+  async velocity(userId: string, rules: VelocityRule[]) {
+    const windows = Object.fromEntries(rules.map((r) => [r.kind, r.windowSeconds]));
+    const { rows } = await this.query(`select * from signal_velocity($1, $2::jsonb)`, [userId, JSON.stringify(windows)]);
+    return rows.map((r) => ({ kind: r.kind as SignalKind, count: Number(r.recent) }));
   }
   async grantsFor(userIds: string[], benefit: string) {
     const { rows } = await this.query(

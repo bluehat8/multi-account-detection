@@ -1,6 +1,6 @@
 // Turn raw request/payment/auth data into hashed signals. Raw values never leave this file.
 import { createHmac } from "node:crypto";
-import { normalizeBilling, normalizeDocument, normalizeEmail, normalizeIp, normalizePhone } from "./normalize.ts";
+import { emailStem, normalizeBilling, normalizeDocument, normalizeEmail, normalizeIp, normalizePhone } from "./normalize.ts";
 
 export type SignalKind =
   | "card" // payment provider card fingerprint (Stripe card.fingerprint)
@@ -9,6 +9,7 @@ export type SignalKind =
   | "document" // national ID / passport
   | "phone"
   | "email"
+  | "email_stem" // near-duplicate email blocking key (derived from email)
   | "device" // first-party device id
   | "billing" // billing name + postal code
   | "ip";
@@ -47,7 +48,10 @@ export function buildSignals(secret: string, input: SignalInput): Signal[] {
     if (value) out.push(hashSignal(secret, kind, value));
   };
 
-  if (input.email) add("email", normalizeEmail(input.email));
+  if (input.email) {
+    add("email", normalizeEmail(input.email));
+    add("email_stem", emailStem(input.email));
+  }
   if (input.phone) {
     if (!input.phone.trim().startsWith("+") && !input.defaultCountryCode) {
       throw new Error("defaultCountryCode is required for phones without a country code");

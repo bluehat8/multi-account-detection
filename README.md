@@ -44,24 +44,28 @@ buildSignals()  ── normalize + HMAC ──►  account_signals (hashes only)
 benefit (trial, credits, referral)            ▼
         │                         find_signal_matches(user)
         ▼                                     │
-claimBenefit() ◄── scoreLinks(): weights, share caps, false-positive overrides
+claimBenefit() ◄── noisy-OR scoring, clusters, velocity, false-positive overrides
         │
    grant │ review │ deny   ──►  account_link_decisions (audit)
 ```
 
-| Signal | Weight | Source |
+| Signal | Confidence | Source |
 |---|---|---|
-| Card fingerprint | 100 | Stripe `card.fingerprint` |
-| OAuth id | 100 | GitHub `id`, Google `sub` |
-| ID document | 100 | if the app collects it |
-| Phone | 80 | normalized to `+<digits>` |
-| BIN + last4 + expiry | 70 | gateways without fingerprints |
-| Device id | 50 | first-party browser id |
-| Email | 50 | gmail dots / `+tags` folded |
-| Billing name + postal | 40 | payment provider |
-| IP | 10 | IPv6 reduced to /64 |
+| OAuth id | .97 | GitHub `id`, Google `sub` |
+| Card fingerprint | .95 | Stripe `card.fingerprint` |
+| ID document | .95 | verified only |
+| Email | .90 | verified; gmail dots / `+tags` folded |
+| Phone | .85 | verified; normalized to `+<digits>` |
+| BIN + last4 + expiry | .80 | gateways without fingerprints |
+| Device id | .60 | first-party browser id |
+| Billing name + postal | .45 | payment provider, name order ignored |
+| Email stem | .30 | near-duplicate emails (`agustin.amaya` ~ `agustin.catarsis`) |
+| IP | .15 | IPv6 reduced to /64 |
 
-Score ≥ 100 → same person (deny the repeated benefit) · 50–99 → review · < 50 → ignore. Values shared by too many accounts (office Wi-Fi, CGNAT) are ignored.
+- **Noisy-OR**: P = 1 − Π(1 − pᵢ) per pair → ≥ 90 same person (deny the repeated benefit) · 60–89 review · < 60 ignore. Weak signals alone never reach same person.
+- **Crowding**: weak signals fade as p/√(n−1) when n accounts share the value; strong ones don't. Values past the share cap (office Wi-Fi, CGNAT, common names) are skipped in SQL.
+- **Clusters**: strong same-person links are followed transitively (A~B card, B~C email ⇒ C can't get A's trial).
+- **Velocity**: signup bursts on one device / IP / card go to review.
 
 ## Example
 
