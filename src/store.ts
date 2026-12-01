@@ -40,8 +40,12 @@ export interface SignalStore {
   /** For each of the user's values covered by a rule: accounts (incl. this one) first seen with it inside the window. */
   velocity(userId: string, rules: VelocityRule[]): Promise<{ kind: SignalKind; count: number }[]>;
   grantsFor(userIds: string[], benefit: string): Promise<Grant[]>;
-  recordBenefit(userId: string, benefit: string): Promise<void>;
+  /** releaseAt set ⇒ held grant (counts as taken, pay out only after releaseDueBenefits). */
+  recordBenefit(userId: string, benefit: string, releaseAt?: Date | null): Promise<void>;
   revokeBenefit(userId: string, benefit: string): Promise<void>;
+  dueGrants(benefit: string, now: Date): Promise<string[]>;
+  releaseBenefit(userId: string, benefit: string): Promise<void>;
+  usersWithFlag(userIds: string[], flag: string): Promise<string[]>;
   logDecision(entry: DecisionLog): Promise<void>;
   addFlags(userId: string, flags: string[]): Promise<void>;
   flags(userId: string): Promise<string[]>;
@@ -109,12 +113,27 @@ export class MemoryStore implements SignalStore, RiskLists {
       return t === undefined ? [] : [{ userId: u, grantedAt: t }];
     });
   }
-  async recordBenefit(userId: string, benefit: string) {
+  holds = new Map<string, number>(); // "user|benefit" -> release epoch ms
+  async recordBenefit(userId: string, benefit: string, releaseAt?: Date | null) {
     const key = `${userId}|${benefit}`;
-    if (!this.grants.has(key)) this.grants.set(key, ++this.clock);
+    if (this.grants.has(key)) return;
+    this.grants.set(key, ++this.clock);
+    if (releaseAt) this.holds.set(key, releaseAt.getTime());
   }
   async revokeBenefit(userId: string, benefit: string) {
     this.grants.delete(`${userId}|${benefit}`);
+    this.holds.delete(`${userId}|${benefit}`);
+  }
+  async dueGrants(benefit: string, now: Date) {
+    return [...this.holds]
+      .filter(([key, t]) => key.endsWith(`|${benefit}`) && t <= now.getTime())
+      .map(([key]) => key.slice(0, -benefit.length - 1));
+  }
+  async releaseBenefit(userId: string, benefit: string) {
+    this.holds.delete(`${userId}|${benefit}`);
+  }
+  async usersWithFlag(userIds: string[], flag: string) {
+    return userIds.filter((u) => this.accountFlags.get(u)?.has(flag));
   }
   async logDecision(entry: DecisionLog) {
     this.decisions.push(entry);
@@ -199,16 +218,38 @@ export class PgStore implements SignalStore, RiskLists {
     );
     return rows.map((r) => ({ userId: String(r.user_id), grantedAt: Number(r.granted_us) }));
   }
-  async recordBenefit(userId: string, benefit: string) {
+  async recordBenefit(userId: string, benefit: string, releaseAt?: Date | null) {
     // clock_timestamp(), not now(): concurrent claims must get distinct, real-time order keys
     await this.query(
-      `insert into benefit_grants (user_id, benefit, granted_at) values ($1, $2, clock_timestamp())
+      `insert into benefit_grants (user_id, benefit, granted_at, release_at) values ($1, $2, clock_timestamp(), $3)
        on conflict do nothing`,
-      [userId, benefit],
+      [userId, benefit, releaseAt ?? null],
     );
   }
   async revokeBenefit(userId: string, benefit: string) {
     await this.query(`delete from benefit_grants where user_id = $1 and benefit = $2`, [userId, benefit]);
+  }
+  async dueGrants(benefit: string, now: Date) {
+    const { rows } = await this.query(
+      `select user_id from benefit_grants where benefit = $1 and release_at is not null and release_at <= $2
+        order by granted_at`,
+      [benefit, now],
+    );
+    return rows.map((r) => String(r.user_id));
+  }
+  async releaseBenefit(userId: string, benefit: string) {
+    await this.query(`update benefit_grants set release_at = null where user_id = $1 and benefit = $2`, [
+      userId,
+      benefit,
+    ]);
+  }
+  async usersWithFlag(userIds: string[], flag: string) {
+    if (!userIds.length) return [];
+    const { rows } = await this.query(`select user_id from account_risk_flags where flag = $1 and user_id = any($2)`, [
+      flag,
+      userIds,
+    ]);
+    return rows.map((r) => String(r.user_id));
   }
   async logDecision(e: DecisionLog) {
     await this.query(

@@ -20,11 +20,19 @@ create table if not exists benefit_grants (
   granted_at timestamptz not null default now(),
   primary key (user_id, benefit)
 );
+-- Held grants (referral rewards during the dispute window): pay out only after release_at, once re-checked.
+alter table benefit_grants add column if not exists release_at timestamptz;
+create index if not exists benefit_grants_due_idx on benefit_grants (benefit, release_at) where release_at is not null;
 
--- Grants are evidence: rows can't be rewritten. Deletes happen only through the account cascade
--- and claimBenefit's race guard (the backend role); clients have no access at all (see RLS below).
+-- Grants are evidence: rows can't be rewritten, except releasing a hold (release_at → null).
+-- Deletes happen only through the account cascade, claimBenefit's race guard and hold revocation
+-- (the backend role); clients have no access at all (see RLS below).
 create or replace function benefit_grants_immutable() returns trigger language plpgsql as $$
 begin
+  if new.user_id = old.user_id and new.benefit = old.benefit and new.granted_at = old.granted_at
+     and old.release_at is not null and new.release_at is null then
+    return new;
+  end if;
   raise exception 'benefit_grants rows are permanent';
 end $$;
 drop trigger if exists benefit_grants_no_update on benefit_grants;

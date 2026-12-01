@@ -66,6 +66,8 @@ claimBenefit() ◄── noisy-OR scoring, clusters, velocity, false-positive ov
 - **Crowding**: weak signals fade as p/√(n−1) when n accounts share the value; strong ones don't. Values past the share cap (office Wi-Fi, CGNAT, common names) are skipped in SQL.
 - **Clusters**: strong same-person links are followed transitively (A~B card, B~C email ⇒ C can't get A's trial).
 - **Velocity**: signup bursts on one device / IP / card go to review.
+- **Risk lists**: disposable email and Tor flag the account (review); VPN/datacenter IPs never link.
+- **Operations**: banned accounts poison their cluster, referral rewards are held and re-checked before payout, a pre-signup bot gate, weekly cohort sweeps and calibration from support verdicts.
 
 ## Example
 
@@ -106,11 +108,13 @@ if (decision === "review") return holdTrialForReview();
 SKILL.md                         agent instructions (Agent Skills format)
 ports/                           AGENTS.md snippet and Cursor rule for agents without skills support
 src/                             normalize, signals, detect (scoring + gate), store (memory + Postgres),
-                                 lists (risk-list loader), risk (signup assessment)
+                                 lists (risk-list loader), risk (signup assessment), botgate (pre-signup),
+                                 sweep (cohort clusters + calibration)
 sql/001_multi_account.sql        migration: signals, grants, overrides, decisions, terms, risk lists, flags, purge
 integrations/                    Stripe & other gateways, OAuth, IP, browser device id
 test/                            node --test (Node ≥ 23.6), Postgres tests on PGlite
 references/patterns.md           field-tested patterns (review UX, DB enforcement, CAPTCHA, webhooks…)
+references/operations.md         jobs, graded responses, reward holds, ban/unban, metrics
 templates/legal.{es,en}.md       Terms + Privacy clauses
 templates/emails.{es,en}.md      user emails: notice, benefit denied, review resolved, closure
 ```

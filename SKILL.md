@@ -28,6 +28,9 @@ Everything below lives next to this file. Copy what the project needs; adapt, do
 | `sql/001_multi_account.sql` | tables, `find_signal_matches()`, permanent grants, terms acceptance, retention purge |
 | `src/lists.ts` | `refreshLists()`: disposable-email, Tor exit, VPN and datacenter lists → Postgres, validated, fail-safe |
 | `src/risk.ts` | `assessSignup()`: account flags + which IP may link; `NEVER_DISPOSABLE` guard |
+| `src/botgate.ts` | pre-signup gate: signed form token, minimum fill time, honeypot |
+| `src/sweep.ts` | `sweep()` cohort clusters (union-find) + markdown report; `calibrate()` confidences from support verdicts |
+| `references/operations.md` | scheduled jobs, graded responses, reward holds, ban/unban checklists, metrics |
 | `integrations/payments.ts` | Stripe (PaymentMethod / Charge / PaymentIntent) and BIN+last4+expiry for gateways without fingerprints |
 | `integrations/identity.ts` | OAuth stable id, client IP with explicit proxy trust, device-id header |
 | `integrations/device-id.client.ts` | browser device id (localStorage + cookie) |
@@ -83,16 +86,20 @@ if (r.decision === "grant")  -> grant as usual (claimBenefit already recorded it
 ```
 - Keep any existing per-account guard (e.g. a unique index on one trial per owner); this adds the per-person layer.
 - Map decisions to reason codes (`LINKED_ACCOUNT_USED_TRIAL`) and to user copy in one place.
-- High-value benefits: wrap claim in a transaction + advisory lock (see the `shortcut:` note in `detect.ts`).
+- Concurrent claims are already safe (record-then-recheck); no transaction needed.
+- Prefer a graded response over all-or-nothing: `review` → short or card-required trial, small credit now (ladder in `references/operations.md`).
+- Referral / cash-like rewards: `claimBenefit(store, userId, "referral_reward", { holdSeconds: 30 * 86400 })`, pay out only what `releaseDueBenefits` releases (it re-checks; new ties or a banned link revoke).
 
 ### 5. Support tooling
 - Linked-accounts view in the existing admin: `linkedAccounts(store, userId)` with score, verdict, and **which kinds matched** (never the hashes).
-- Actions: mark false positive (`account_link_overrides`), confirm, start consolidation.
+- Actions: mark false positive / confirm (`account_link_overrides`), ban (`addFlags(id, ["banned"])` → accounts tied to it are denied benefits), start consolidation.
+- Weekly `sweep(query, since)` → `sweepToMarkdown` for the queue; monthly `calibrate(...)` from support verdicts. Jobs, ban/unban checklists and metrics: `references/operations.md`.
 - Consolidation flow (from `templates/emails.*`): notice with deadline (default 14 days) → other plans stop renewing → close the rest → refund or credit unused renewals. Immediate action only for fraud, bots, resale, chargebacks.
 - Closing for abuse: soft-delete the account and keep its signals for the period stated in the privacy policy (default 12 months) so it can't just re-register; normal deletions cascade.
 
 ### 6. Stop bulk creation (if missing)
 CAPTCHA verified server-side on signup, signup/login rate limit per IP, email confirmation before any benefit. Details in `references/patterns.md`.
+Plus `src/botgate.ts`: `issueFormToken` when rendering the form, `checkSignupForm` on submit (signed token, ≥ 3 s fill time, honeypot); on failure answer like a success and create nothing.
 
 ### 7. Legal and evidence
 - Merge `templates/legal.{es,en}.md` into the project's Terms and Privacy pages (fill `[BRACKETS]`, keep periods equal to the SQL purge).

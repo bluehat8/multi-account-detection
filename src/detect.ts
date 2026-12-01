@@ -1,6 +1,6 @@
 // Scoring and the benefit gate: the only place that decides.
 import type { SignalKind } from "./signals.ts";
-import type { Match, ShareCaps, SignalStore, VelocityRule } from "./store.ts";
+import type { Grant, Match, ShareCaps, SignalStore, VelocityRule } from "./store.ts";
 import { DEFAULT_REVIEW_FLAGS } from "./risk.ts";
 
 /**
@@ -122,20 +122,28 @@ export interface Burst {
   windowSeconds: number;
 }
 
+
 export interface BenefitDecision {
   decision: "grant" | "deny" | "review";
   links: Link[]; // direct links at review level or above (false positives removed)
   cluster: string[]; // transitive same-person accounts
-  holders: string[]; // linked/cluster accounts that already received this benefit
+  holders: string[]; // linked/cluster accounts that already received this benefit (earlier ones, after a claim)
+  banned: string[]; // linked/cluster accounts flagged "banned"
   bursts: Burst[]; // velocity rules exceeded
-  flags: string[]; // account risk flags that triggered review (disposable_email, tor_ip...)
+  flags: string[]; // this account's risk flags that triggered review (disposable_email, tor_ip...)
+  releaseAt?: Date; // set when the grant is held (claimBenefit with holdSeconds)
 }
 
-function decide(links: Link[], cluster: Set<string>, held: Set<string>, suspicious: boolean): BenefitDecision["decision"] {
-  if ([...cluster].some((u) => held.has(u))) return "deny";
-  if (links.some((l) => l.verdict === "same_person" && held.has(l.userId))) return "deny";
-  if (links.some((l) => held.has(l.userId))) return "review";
-  return suspicious ? "review" : "grant";
+interface Context extends Omit<BenefitDecision, "decision" | "holders"> {
+  grants: Grant[]; // this account's and its linked/cluster accounts' grants of the benefit
+}
+
+function decide(c: Context, held: Set<string>): BenefitDecision["decision"] {
+  const cluster = new Set(c.cluster);
+  const strong = (u: string) => cluster.has(u) || c.links.some((l) => l.userId === u && l.verdict === "same_person");
+  if ([...held, ...c.banned].some(strong)) return "deny";
+  if ([...held, ...c.banned].length) return "review"; // only review-level links remain
+  return c.bursts.length || c.flags.length ? "review" : "grant";
 }
 
 async function bursts(store: SignalStore, userId: string, rules: VelocityRule[]): Promise<Burst[]> {
@@ -147,17 +155,7 @@ async function bursts(store: SignalStore, userId: string, rules: VelocityRule[])
   });
 }
 
-/**
- * Gate a free/subsidized benefit (trial, free credits, referral bonus, intro price).
- * The first account of a person keeps it; later same-person accounts (direct or transitive) are denied;
- * likely ones and signup bursts go to review. Never use this to block login or paid usage.
- */
-export async function checkBenefit(
-  store: SignalStore,
-  userId: string,
-  benefit: string,
-  opts: DetectOptions = {},
-): Promise<BenefitDecision> {
+async function gather(store: SignalStore, userId: string, benefit: string, opts: DetectOptions): Promise<Context> {
   const reviewFlags = new Set<string>(opts.reviewFlags ?? DEFAULT_REVIEW_FLAGS);
   const [direct, cluster, burst, accountFlags] = await Promise.all([
     linkedAccounts(store, userId, opts),
@@ -165,48 +163,102 @@ export async function checkBenefit(
     bursts(store, userId, opts.velocity ?? DEFAULT_VELOCITY),
     store.flags(userId),
   ]);
-  const flags = accountFlags.filter((f) => reviewFlags.has(f));
   const links = direct.filter((l) => l.verdict !== "none");
-  const candidates = [...new Set([...links.map((l) => l.userId), ...cluster])];
-  const holders = candidates.length ? (await store.grantsFor(candidates, benefit)).map((g) => g.userId) : [];
-  const decision = decide(links, new Set(cluster), new Set(holders), burst.length > 0 || flags.length > 0);
-  await store.logDecision({
-    userId,
-    benefit,
-    decision,
-    score: links[0]?.score ?? 0,
-    links: { links, cluster, burst, flags },
-  });
-  return { decision, links, cluster, holders, bursts: burst, flags };
+  const others = [...new Set([...links.map((l) => l.userId), ...cluster])];
+  const [grants, banned] = await Promise.all([
+    store.grantsFor([userId, ...others], benefit),
+    store.usersWithFlag(others, "banned"),
+  ]);
+  return { links, cluster, bursts: burst, flags: accountFlags.filter((f) => reviewFlags.has(f)), banned, grants };
+}
+
+/** Grants of linked accounts made before this account's own grant (ties: lower user id wins). */
+function earlierThanMine(c: Context, userId: string): string[] {
+  const mine = c.grants.find((g) => g.userId === userId);
+  if (!mine) throw new Error("benefit grant was not recorded");
+  return c.grants
+    .filter((g) => g.userId !== userId)
+    .filter((g) => g.grantedAt < mine.grantedAt || (g.grantedAt === mine.grantedAt && g.userId < userId))
+    .map((g) => g.userId);
+}
+
+async function log(store: SignalStore, userId: string, benefit: string, decision: BenefitDecision["decision"], c: Context) {
+  const { grants, ...evidence } = c;
+  await store.logDecision({ userId, benefit, decision, score: c.links[0]?.score ?? 0, links: evidence });
+}
+
+/**
+ * Gate a free/subsidized benefit (trial, free credits, referral bonus, intro price).
+ * The first account of a person keeps it; later same-person accounts (direct or transitive) are denied,
+ * as are accounts tied to a banned one; likely ones, bursts and flagged accounts go to review.
+ * Never use this to block login or paid usage.
+ */
+export async function checkBenefit(
+  store: SignalStore,
+  userId: string,
+  benefit: string,
+  opts: DetectOptions = {},
+): Promise<BenefitDecision> {
+  const c = await gather(store, userId, benefit, opts);
+  const holders = c.grants.filter((g) => g.userId !== userId).map((g) => g.userId);
+  const decision = decide(c, new Set(holders));
+  await log(store, userId, benefit, decision, c);
+  const { grants, ...rest } = c;
+  return { decision, holders, ...rest };
 }
 
 /**
  * checkBenefit + record the grant when allowed, safe against concurrent claims without transactions:
  * record first, then re-check; among linked accounts the earliest grant (ties: lowest user id) keeps it,
  * later ones are revoked. Each claim's insert precedes its own re-check, so the later claimer always sees the other.
+ * holdSeconds: hold the grant (referral rewards: your processor's dispute window); pay out only when
+ * releaseDueBenefits releases it.
  */
 export async function claimBenefit(
   store: SignalStore,
   userId: string,
   benefit: string,
-  opts: DetectOptions = {},
+  opts: DetectOptions & { holdSeconds?: number } = {},
 ): Promise<BenefitDecision> {
   const pre = await checkBenefit(store, userId, benefit, opts);
   if (pre.decision !== "grant") return pre;
-  await store.recordBenefit(userId, benefit);
+  const releaseAt = opts.holdSeconds ? new Date(Date.now() + opts.holdSeconds * 1000) : undefined;
+  await store.recordBenefit(userId, benefit, releaseAt ?? null);
 
-  const others = [...new Set([...pre.links.map((l) => l.userId), ...pre.cluster])];
-  const grants = await store.grantsFor([userId, ...others], benefit);
-  const mine = grants.find((g) => g.userId === userId);
-  if (!mine) throw new Error("benefit grant was not recorded");
-  const earlier = grants
-    .filter((g) => g.userId !== userId)
-    .filter((g) => g.grantedAt < mine.grantedAt || (g.grantedAt === mine.grantedAt && g.userId < userId))
-    .map((g) => g.userId);
-  const decision = decide(pre.links, new Set(pre.cluster), new Set(earlier), false);
-  if (decision === "grant") return pre;
+  const c = await gather(store, userId, benefit, { ...opts, velocity: [] });
+  const earlier = earlierThanMine({ ...c, flags: [] }, userId);
+  const decision = decide({ ...c, flags: [] }, new Set(earlier));
+  if (decision === "grant") return { ...pre, releaseAt };
 
   await store.revokeBenefit(userId, benefit);
-  await store.logDecision({ userId, benefit, decision, score: pre.links[0]?.score ?? 0, links: pre });
-  return { ...pre, decision, holders: earlier };
+  await log(store, userId, benefit, decision, c);
+  const { grants, ...rest } = c;
+  return { ...rest, bursts: pre.bursts, flags: pre.flags, decision, holders: earlier };
+}
+
+/**
+ * Run on a schedule for each held benefit. Re-checks every due grant with today's evidence:
+ * still clean → released (pay it out now); now tied to an earlier holder or a banned account → revoked;
+ * newly suspicious (burst, flag, review-level tie) → left held for support.
+ */
+export async function releaseDueBenefits(
+  store: SignalStore,
+  benefit: string,
+  opts: DetectOptions = {},
+  now = new Date(),
+): Promise<{ released: string[]; revoked: string[]; review: string[] }> {
+  const out = { released: [] as string[], revoked: [] as string[], review: [] as string[] };
+  for (const userId of await store.dueGrants(benefit, now)) {
+    const c = await gather(store, userId, benefit, opts);
+    const decision = decide(c, new Set(earlierThanMine(c, userId)));
+    await log(store, userId, benefit, decision, c);
+    if (decision === "grant") {
+      await store.releaseBenefit(userId, benefit);
+      out.released.push(userId);
+    } else if (decision === "deny") {
+      await store.revokeBenefit(userId, benefit);
+      out.revoked.push(userId);
+    } else out.review.push(userId);
+  }
+  return out;
 }
